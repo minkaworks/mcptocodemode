@@ -5,18 +5,20 @@ hiding the upstream tools so the agent sees only Code Mode's three.
 
 ## By hand
 
+These examples run `mcptocodemode` from `PATH`. Agents that start servers without your shell's `PATH` need the absolute path, which `command -v mcptocodemode` prints; `setup` writes the absolute path for you.
+
 **Claude Code**
 
 ```bash
-claude mcp add codemode -- npx -y mcptocodemode serve
+claude mcp add codemode -- mcptocodemode serve
 ```
 
 **Codex**: `~/.codex/config.toml`
 
 ```toml
 [mcp_servers.codemode]
-command = "npx"
-args = ["-y", "mcptocodemode", "serve"]
+command = "mcptocodemode"
+args = ["serve"]
 ```
 
 `search` and `describe` are read-only, so Codex runs them without asking. `execute` can call any of your tools, so Codex asks before each run. Two ways to stop the prompts:
@@ -29,13 +31,13 @@ args = ["-y", "mcptocodemode", "serve"]
 **Cursor**: `~/.cursor/mcp.json` or `.cursor/mcp.json`
 
 ```json
-{ "mcpServers": { "codemode": { "command": "npx", "args": ["-y", "mcptocodemode", "serve"] } } }
+{ "mcpServers": { "codemode": { "command": "mcptocodemode", "args": ["serve"] } } }
 ```
 
 **OpenCode**: `~/.config/opencode/opencode.json` or `opencode.json`
 
 ```json
-{ "mcp": { "codemode": { "type": "local", "command": ["npx", "-y", "mcptocodemode", "serve"] } } }
+{ "mcp": { "codemode": { "type": "local", "command": ["mcptocodemode", "serve"] } } }
 ```
 
 OpenCode 2 has a code mode of its own and wraps MCP tools in it, so the model ends up calling `execute` through OpenCode's `execute`. It works, but it is slower than in agents without one.
@@ -43,16 +45,16 @@ OpenCode 2 has a code mode of its own and wraps MCP tools in it, so the model en
 **Pi**
 
 ```bash
-pi mcp add codemode -- npx -y mcptocodemode serve
+pi mcp add codemode -- mcptocodemode serve
 ```
 
 **Anything else that speaks MCP** can run it as a stdio server:
 
 ```bash
-npx -y mcptocodemode serve --config /path/to/servers.json
+mcptocodemode serve --config /path/to/servers.json
 ```
 
-Leave `--config` out to use the configs it [discovers](configuration.md#discovery). Without MCP support, use the [library](../README.md#library).
+Leave `--config` out to use the configs it [discovers](configuration.md#discovery). 
 
 Tested end to end, each agent answering a question through the three tools while MCPtoCodeMode read that agent's config: Claude Code 2.1, Codex 0.163, OpenCode 2.1, Pi 1.3, and Grok 1.0. Cursor's config format is covered by tests; its agent was not run.
 
@@ -73,8 +75,8 @@ Tested end to end, each agent answering a question through the three tools while
    {
      "mcpServers": {
        "codemode": {
-         "command": "npx",
-         "args": ["-y", "mcptocodemode", "serve", "--config", "/absolute/path/servers.json"]
+         "command": "mcptocodemode",
+         "args": ["serve", "--config", "/absolute/path/servers.json"]
        }
      }
    }

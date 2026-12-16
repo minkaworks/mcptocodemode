@@ -1,5 +1,7 @@
 # Protocol comparison
 
+These measurements were made with the 0.6 TypeScript release. The scripts named below were removed with the Rust rewrite in 0.7.0 and are in the history at tag `v0.6.1`.
+
 Measured on 23 October 2026, Node v26.12.1, macOS, with the code in the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md), after 0.2.1. The model section is older and says which build it ran. No model was in the loop. A script drove the same eight upstream calls through two hosts, so the numbers are about bytes and time, not about whether a model writes good code.
 
 The servers are the reference implementations in [modelcontextprotocol/servers](https://github.com/modelcontextprotocol/servers), pinned in `mcptocodemode.reference.example.json`: everything, filesystem, memory, sequential thinking, time, git, and fetch. All seven connected. Together they expose 55 tools. Raw output is `experiments/reference-servers.json`. Repeat with `bun run build && bun run measure`.
