@@ -12,72 +12,38 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   check:
-    name: Node ${{ matrix.node }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        node: [20, 22, 24, 26]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          bun-version-file: package.json
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node }}
-          check-latest: true
-      - name: Install
-        run: bun install --frozen-lockfile
-      - name: Typecheck
-        run: bun run typecheck
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: bun run test
+        run: cargo test --locked
+      - name: Offline demo
+        run: cargo run --locked --quiet -- demo --json
 
-  package:
-    name: Package Node ${{ matrix.node }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [20, 22, 24, 26]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node }}
-          check-latest: true
-      - name: Install
-        run: bun install --frozen-lockfile
-      - name: Build
-        run: bun run build
-      - name: Verify the offline demo
-        run: node dist/cli.js demo --json
-      - name: Check version, changelog, and package contents
-        run: node scripts/release.mjs check
-      - name: Install and test the packed package
-        run: node scripts/smoke-package.mjs
-
-  bun:
-    name: Bun
+  release-check:
+    name: Version and changelog
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-      - name: Install
-        run: bun install --frozen-lockfile
-      - name: Typecheck
-        run: bun --bun run typecheck
-      - name: Test
-        run: bun run test:bun
-      - name: Build
-        run: bun --bun run build
-      - name: Verify the offline demo
-        run: bun dist/cli.js demo --json
+      - name: The Cargo version has a CHANGELOG section
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          grep -q "^## \[$version\]" CHANGELOG.md || { echo "CHANGELOG.md has no section for $version"; exit 1; }
