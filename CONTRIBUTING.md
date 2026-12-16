@@ -1,6 +1,6 @@
 # Contributing
 
-This repository follows the [minkaworks repository standard](STANDARD.md), revision 2. Exceptions: none.
+This repository follows the [minkaworks repository standard](STANDARD.md), revision 2. Exceptions: the Node.js rules for CI and publishing map to a Rust crate released as GitHub binaries, as the standard's "This repository" section describes.
 
 ## License
 
@@ -8,49 +8,45 @@ A contribution is licensed under the MIT license in [LICENSE](LICENSE).
 
 ## Setup
 
-Install [Bun](https://bun.sh/) 1.4.5 and [Node.js](https://nodejs.org/) 20 or newer. Both are declared in `package.json` (`packageManager` and `engines`). Bun installs dependencies and runs the scripts. Node runs the tests, because the published package runs on Node.
+Install stable Rust with [rustup](https://rustup.rs/). The crate uses edition 2024.
 
 ```bash
-bun install
-bun run typecheck
-bun run test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
 ```
 
-`bun run build` writes `dist/`. `node dist/cli.js serve --config mcptocodemode.config.example.json` starts the notes demo.
+That is the whole gate, and CI runs the same three commands on Linux, macOS and Windows. The tests need no network and no credentials. Their MCP servers are built into the binary: `mcptocodemode test-fixture tiny|self|silent|exit` for stdio, `demo-upstream` for the notes demo, and an in-process mail server for `demo`. `tests/protocol_e2e.rs` starts the built binary over stdio and compares the full exchange with `tests/golden/serve_notes.txt`.
 
-`bun run demo` builds and verifies a deterministic mailbox comparison without credentials or external services. After building, `node dist/cli.js demo --json` prints the full measurement. The CLI and full benchmark share the same fixture and measurement implementation.
+`cargo run -- serve --config mcptocodemode.config.example.json` starts the notes demo. `cargo run -- demo --json` prints the offline mail measurement.
 
-`bun run test:package` builds, packs, and installs the real tarball into a temporary directory, then verifies the public CLI and all three tools through stdio MCP. Dependency installation may use npm's network; the checks use synthetic data, isolated config/cache directories, and no credentials. The temporary install is removed afterwards.
+`cargo build --release` writes `target/release/mcptocodemode`, built for size: `opt-level = "s"`, LTO, one codegen unit, stripped. To try it as `cm`, symlink it under that name.
 
-`bun run measure` repeats the comparison in [REPORT.md](REPORT.md). It needs a network connection, `npx`, and `uvx`. `bun run bench:model` runs the model section after `bun run measure` has written its fixtures. It needs `OPENROUTER_API_KEY` in the environment or in `.env`, and costs about $1.40 with the default models. CI runs neither.
-
-Node.js 20 stopped receiving security fixes on 30 April 2026. CI still runs it because `engines` allows it. Use 22, 24, or 26 for daily work.
-
-Bun is also a supported runtime. `bun run test:bun` runs the same tests with `bun test`, and `bun dist/cli.js serve` starts the server on Bun.
+Source layout: `src/main.rs` is the CLI. `src/mcp/` is the MCP JSON-RPC layer (stdio, Streamable HTTP, legacy SSE, in-memory) written for wire parity with the TypeScript SDK the 0.6 releases used. `src/sandbox.rs` runs QuickJS through rquickjs on one thread per session. `src/upstream.rs` connects to upstream servers, `src/oauth.rs` signs in to remote ones, and `src/registry.rs` reads the MCP registry.
 
 ## Changes
 
 - Write committed prose and commit subjects in English. Use an imperative subject. Explain why in the body when the diff does not.
 - Update [SPEC.md](SPEC.md) in the same change when `search`, `describe`, or `execute` changes.
-- Add an `Unreleased` entry to [CHANGELOG.md](CHANGELOG.md) when a user of the server, the library, or the repository can observe the change.
+- Add an `Unreleased` entry to [CHANGELOG.md](CHANGELOG.md) when a user of the server, the crate, or the repository can observe the change.
 - Keep secrets, `.env` files, and private MCP configs out of the diff. Examples use placeholders such as `${TOKEN}`.
 - The server advertises three tools. A fourth tool is a change to `SPEC.md` and the pull request says why.
 
 ## Pull requests
 
-Use the pull request template. CI runs `bun run typecheck` and `bun run test` on the latest patch of Node.js 20, 22, 24, and 26, and `bun run test:bun` on Bun. The package matrix uses those same majors to build `dist/`, run `node scripts/release.mjs check`, and install/test the tarball.
+Use the pull request template. CI runs `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` and the offline demo on Ubuntu, macOS and Windows, and checks that the version in `Cargo.toml` has a `CHANGELOG.md` section.
 
 ## Releases
 
-1. In one commit on `main`, set `version` in `package.json` and move the `Unreleased` entries into a dated `## [X.Y.Z] - YYYY-MM-DD` section, with its compare link at the bottom of `CHANGELOG.md`.
-2. `bun run build && node scripts/release.mjs check` passes locally.
+1. In one commit on `main`, set `version` in `Cargo.toml` (and `Cargo.lock`, which `cargo build` updates) and move the `Unreleased` entries into a dated `## [X.Y.Z] - YYYY-MM-DD` section, with its compare link at the bottom of `CHANGELOG.md`.
+2. The gate above passes locally.
 3. `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) checks the tag against the version and the changelog, stages the package on npm with provenance through trusted publishing, and creates the GitHub release from that changelog section. The version goes live when a maintainer approves the staged package with their passkey, on npmjs.com or with `npm stage list mcptocodemode` and `npm stage approve <id>`. Do not run `npm publish` by hand.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) checks that the tag is on `main` and matches the version and the changelog, creates the GitHub release from that changelog section, builds `mcptocodemode-<target>.tar.gz` (`.zip` on Windows) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, smoke-tests each native build, and uploads them with `SHA256SUMS`. Rerunning it for a tag keeps the release and replaces the assets. The install script at `tools.minkaworks.com` is published separately from these assets.
 
-To try the pipeline without moving `latest`, set a prerelease version such as `0.3.0-rc.1` and push `v0.3.0-rc.1`. It publishes under the npm tag `next`, takes its notes from `Unreleased`, and its GitHub release is a prerelease.
+A prerelease version such as `0.8.0-rc.1` makes a GitHub prerelease and skips the dated-section check.
 
-npm trusts the workflow through the package's trusted publisher: `minkaworks/mcptocodemode`, workflow `release.yml`, environment `npm`. It may only stage. Publishing directly is not allowed, so every release needs a maintainer's approval.
+The npm package is no longer published. Do not run `npm publish`.
 
 ## Conduct and vulnerabilities
 

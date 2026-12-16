@@ -20,3 +20,6 @@ coverage
 .vscode/
 *.swp
 *~
+
+# rust
+/target

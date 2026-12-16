@@ -1,0 +1,254 @@
+//! Ports of schema.test.ts, search.test.ts, describe.test.ts, ident.test.ts,
+//! and the pure parts of protocol.test.ts, plus byte-for-byte checks against
+//! what the TypeScript release rendered (tests/golden/render.json).
+
+mod common;
+
+use mcptocodemode::cache::spec_key;
+use mcptocodemode::catalog::{catalog_from_flat_tools, catalog_from_servers, namespace_from_tools};
+use mcptocodemode::config::{ServerSpec, Transport};
+use mcptocodemode::describe::{describe_target, render_sdk};
+use mcptocodemode::ident::{to_ident, unique_ident, unique_method_ident};
+use mcptocodemode::schema::{RenderOpts, schema_to_type};
+use mcptocodemode::search::{SearchOptions, search_catalog};
+use mcptocodemode::types::{Catalog, ListedTool};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+fn golden() -> Value {
+    serde_json::from_str(include_str!("golden/render.json")).unwrap()
+}
+
+fn render(schema: Value) -> String {
+    schema_to_type(Some(&schema), 0, RenderOpts::default())
+}
+
+fn search(catalog: &Catalog, query: &str, limit: Option<i64>) -> Value {
+    Value::Object(search_catalog(catalog, query, SearchOptions { server: None, limit }).unwrap())
+}
+
+fn calendar() -> Catalog {
+    let cal = common::tools(json!([
+        { "name": "list-events", "description": "List events.", "inputSchema": { "type": "object", "required": ["calendarId"], "properties": { "calendarId": { "type": "string" } } } },
+        { "name": "delete", "description": "A reserved word.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "read", "inputSchema": { "type": "object", "properties": {} }, "outputSchema": { "type": "object", "required": ["content"], "properties": { "content": { "type": "string" } } } },
+        { "name": "multi", "description": "Line one.\nLine two with */ end.", "inputSchema": { "type": "object", "properties": {
+            "a-b": { "type": ["string", "null"] },
+            "t": { "type": "array", "items": [{ "type": "string" }, { "type": "number" }] },
+            "e": { "enum": ["x", 1, null, {}] },
+            "c": { "const": true },
+            "m": { "type": "object", "additionalProperties": { "type": "integer" } },
+            "o": { "type": "object", "additionalProperties": true },
+            "z": { "type": "object", "additionalProperties": false }
+        } } }
+    ]));
+    let notes = common::tools(json!([{ "name": "get", "inputSchema": { "type": "object", "properties": {} } }]));
+    catalog_from_servers(&[("google-calendar", cal), ("notes", notes), ("state", vec![])])
+}
+
+fn flat() -> Catalog {
+    catalog_from_flat_tools(&common::tools(json!([
+        { "name": "gmail__search", "description": "Search for relevant emails in the user's connected Gmail account.", "inputSchema": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string", "description": "Gmail search query" } } } },
+        { "name": "gmail__list_labels", "description": "List all Gmail labels.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "google_calendar__search", "description": "Search for events in Google Calendar.", "inputSchema": { "type": "object", "properties": { "time_min": { "type": "string" }, "time_max": { "type": "string" } } } },
+        { "name": "cursor__user-Trello-trelloReadCard", "description": "Read a Trello card.", "inputSchema": { "type": "object", "required": ["cardId"], "properties": { "cardId": { "type": "string" } } } },
+        { "name": "gmail__get_Label", "description": "x", "inputSchema": {} },
+        { "name": "gmail__getLabel", "description": "x", "inputSchema": {} },
+        { "name": "gmail__get-label", "description": "x", "inputSchema": {} },
+        { "name": "gmail__GetLabel", "description": "x", "inputSchema": {} }
+    ])))
+    .unwrap()
+}
+
+#[test]
+fn renders_what_the_typescript_release_rendered() {
+    let golden = golden();
+    let cal = calendar();
+    assert_eq!(render_sdk(&cal), golden["sdk"].as_str().unwrap());
+    assert_eq!(describe_target(&cal, "google_calendar.multi").unwrap(), golden["describeMulti"].as_str().unwrap());
+    assert_eq!(describe_target(&cal, "state_").unwrap(), golden["describeState"].as_str().unwrap());
+    let flat = flat();
+    assert_eq!(search(&flat, "unread email", None), golden["flatSearch"]);
+    assert_eq!(search(&flat, "label", None), golden["flatSearchLabel"]);
+    assert_eq!(search(&flat, "", Some(25)), golden["flatEmpty"]);
+    let big_tools: Vec<ListedTool> = (0..200)
+        .map(|i| {
+            ListedTool::from_value(&json!({
+                "name": format!("tool_{i}"),
+                "description": "d".repeat(150),
+                "inputSchema": { "type": "object", "properties": { "a": { "type": "string", "description": "p".repeat(300) } } }
+            }))
+            .unwrap()
+        })
+        .collect();
+    let big = catalog_from_servers(&[("big", big_tools)]);
+    assert_eq!(describe_target(&big, "big").unwrap(), golden["bigServer"].as_str().unwrap());
+    assert_eq!(search(&big, "tool 5", Some(3)), golden["bigSearch"]);
+}
+
+#[test]
+fn keys_specs_as_the_typescript_release_did() {
+    let golden = golden();
+    let mut http = ServerSpec::remote("docs", Transport::Http, "https://example.com/mcp");
+    http.headers = Some(
+        [("Authorization", "Bearer s3cret"), ("x-API_key", "1"), ("X_b", "2"), ("x-a", "3")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
+    assert_eq!(spec_key(&http), golden["keys"]["http"].as_str().unwrap());
+    let mut stdio = ServerSpec::stdio("tiny", "node", &["a", "b"]);
+    stdio.env = Some(
+        [("B_X", "1"), ("BX", "2"), ("a", "3"), ("A", "4"), ("a-b", "5")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+    );
+    stdio.cwd = Some("/tmp".into());
+    assert_eq!(spec_key(&stdio), golden["keys"]["stdio"].as_str().unwrap());
+}
+
+// schema.test.ts
+#[test]
+fn renders_objects_enums_unions_and_arrays() {
+    let ty = render(json!({
+        "type": "object",
+        "required": ["action", "to"],
+        "properties": {
+            "action": { "type": "string", "enum": ["create_event", "link"], "description": "What to do" },
+            "to": { "type": "array", "items": { "type": "string" }, "description": "Recipients" },
+            "extra": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+            "content-type": { "type": "string" }
+        }
+    }));
+    assert!(ty.contains("action: \"create_event\" | \"link\";"));
+    assert!(ty.contains("to: string[];"));
+    assert!(ty.contains("extra?: string | string[];"));
+    assert!(ty.contains("\"content-type\"?: string;"));
+    assert!(ty.contains("/** What to do */"));
+}
+
+#[test]
+fn renders_an_empty_closed_object_as_braces() {
+    assert_eq!(render(json!({ "type": "object", "properties": {}, "additionalProperties": false })), "{}");
+}
+
+#[test]
+fn parenthesizes_an_array_of_a_union() {
+    assert_eq!(
+        render(json!({ "type": "array", "items": { "anyOf": [{ "type": "string" }, { "type": "number" }] } })),
+        "(string | number)[]"
+    );
+    assert_eq!(render(json!({ "type": "array", "items": { "type": "string" } })), "string[]");
+}
+
+// search.test.ts
+fn search_catalog_fixture() -> Catalog {
+    catalog_from_flat_tools(&common::tools(json!([
+        { "name": "gmail__search", "description": "Search for relevant emails in the user's connected Gmail account.", "inputSchema": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string", "description": "Gmail search query" } } } },
+        { "name": "gmail__list_labels", "description": "List all Gmail labels.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "google_calendar__search", "description": "Search for events in Google Calendar.", "inputSchema": { "type": "object", "properties": { "time_min": { "type": "string" }, "time_max": { "type": "string" } } } },
+        { "name": "cursor__user-Trello-trelloReadCard", "description": "Read a Trello card.", "inputSchema": { "type": "object", "required": ["cardId"], "properties": { "cardId": { "type": "string" } } } }
+    ])))
+    .unwrap()
+}
+
+#[test]
+fn keeps_the_full_catalog_out_of_a_search_hit() {
+    let found = search(&search_catalog_fixture(), "unread email", None);
+    let idents: Vec<&str> = found["servers"].as_array().unwrap().iter().map(|s| s["ident"].as_str().unwrap()).collect();
+    assert_eq!(idents, ["gmail", "google_calendar", "cursor"]);
+    assert_eq!(found["hits"][0]["method"], "search");
+    assert_eq!(found["hits"][0]["server"], "gmail");
+    assert_eq!(found["hits"][0]["required"], json!(["query"]));
+    assert!(!found["hits"][0].to_string().contains("inputSchema"));
+}
+
+#[test]
+fn describes_one_method_as_typescript() {
+    let ts = describe_target(&search_catalog_fixture(), "gmail.search").unwrap();
+    assert!(ts.contains("gmail.search(input:"));
+    assert!(ts.contains("query: string"));
+    assert!(ts.contains("Promise<unknown>"));
+    let cursor = describe_target(&search_catalog_fixture(), "cursor.user_Trello_trelloReadCard").unwrap();
+    assert!(cursor.contains("cardId: string"));
+}
+
+#[test]
+fn inlines_the_signature_of_the_top_matches_but_not_of_an_empty_sample() {
+    let catalog = catalog_from_servers(&[(
+        "notes",
+        common::tools(json!([
+            { "name": "get", "description": "Read one note.", "inputSchema": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } } } },
+            { "name": "list", "description": "List notes.", "inputSchema": { "type": "object", "properties": {} } }
+        ])),
+    )]);
+    let found = search(&catalog, "get one note", None);
+    let signature = found["hits"][0]["signature"].as_str().unwrap();
+    assert!(signature.contains("notes.get(input: {"));
+    assert!(signature.contains("id: string;"));
+    let sample = search(&catalog, "", None);
+    assert!(sample["hits"].as_array().unwrap().iter().all(|h| h.get("signature").is_none()));
+}
+
+// describe.test.ts. The TypeScript suite ran tsc over the SDK; here the SDK
+// has to equal the TypeScript release's output byte for byte (above).
+#[test]
+fn describe_renders_the_sdk_and_dotted_methods() {
+    let cal = calendar();
+    let sdk = render_sdk(&cal);
+    assert!(sdk.contains("declare const google_calendar: {"));
+    assert!(sdk.contains("list_events(input: {"));
+    assert!(sdk.contains("resources: {"));
+    assert!(sdk.contains("delete(input?:"));
+    let read = describe_target(&cal, "google_calendar.read").unwrap();
+    let compact: String = read.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(compact.contains("Promise<{ content: string; }>"), "{read}");
+    assert!(describe_target(&cal, "google_calendar.delete").unwrap().contains("Promise<unknown>"));
+    assert!(describe_target(&cal, "notes.resources.read").unwrap().contains("uri: string;"));
+    assert!(describe_target(&cal, "google_calendar.list_events").unwrap().contains("google_calendar.list_events(input: {"));
+    assert!(describe_target(&cal, "notes.prompts.get").unwrap().contains("notes.prompts.get(input: {"));
+}
+
+// ident.test.ts
+#[test]
+fn sanitizes_identifiers_and_suffixes_collisions() {
+    assert_eq!(to_ident("user-Trello-trelloWritePlanner___11"), "user_Trello_trelloWritePlanner_11");
+    assert_eq!(to_ident("123abc"), "_123abc");
+    assert_eq!(to_ident("return"), "return_");
+    let mut used = HashSet::new();
+    assert_eq!(unique_ident("search", &mut used), "search");
+    assert_eq!(unique_ident("search", &mut used), "search_2");
+    let mut used: HashSet<String> = ["resources".to_string(), "prompts".to_string()].into();
+    assert_eq!(unique_method_ident("delete", &mut used), "delete");
+    assert_eq!(unique_method_ident("new", &mut used), "new");
+    assert_eq!(unique_method_ident("constructor", &mut used), "constructor_");
+    assert_eq!(unique_method_ident("resources", &mut used), "resources_2");
+}
+
+// protocol.test.ts, the pure parts.
+#[test]
+fn reserves_resources_and_prompts_and_describes_a_dotted_method() {
+    let server = namespace_from_tools(
+        "box",
+        &common::tools(
+            json!([{ "name": "resources", "description": "Not the protocol object.", "inputSchema": { "type": "object", "properties": {} } }]),
+        ),
+        &mut HashSet::new(),
+    );
+    assert_eq!(server.tools.iter().find(|t| t.name == "resources").unwrap().method, "resources_2");
+    let ts = describe_target(&Catalog { servers: vec![server] }, "box.resources.read").unwrap();
+    assert!(ts.contains("box.resources.read(input:"));
+    assert!(ts.contains("uri: string"));
+}
+
+#[test]
+fn keeps_protocol_methods_out_of_an_empty_search_and_finds_them_by_name() {
+    let catalog = catalog_from_servers(&[(
+        "notes",
+        common::tools(json!([{ "name": "list", "description": "List notes.", "inputSchema": { "type": "object", "properties": {} } }])),
+    )]);
+    let sample = search(&catalog, "", None);
+    assert_eq!(sample["servers"][0], json!({ "name": "notes", "ident": "notes", "toolCount": 1 }));
+    let methods: Vec<&str> = sample["hits"].as_array().unwrap().iter().map(|h| h["method"].as_str().unwrap()).collect();
+    assert_eq!(methods, ["list"]);
+    let found = search(&catalog, "resources", None);
+    assert!(found["hits"].as_array().unwrap().iter().any(|h| h["method"] == "resources.list"));
+}

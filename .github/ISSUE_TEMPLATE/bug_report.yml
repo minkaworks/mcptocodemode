@@ -29,8 +29,8 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: Node.js, mcptocodemode, and the upstream server if the failure is there.
-      placeholder: node 24.x, mcptocodemode 0.1.0
+      description: OS, mcptocodemode --version, and the upstream server if the failure is there.
+      placeholder: macOS 15 arm64, mcptocodemode 0.7.0
     validations:
       required: true
   - type: checkboxes

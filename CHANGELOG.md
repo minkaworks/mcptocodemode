@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+### Changed
+
+- MCPtoCodeMode is a single native binary written in Rust instead of a Node.js package. `serve` takes about 6 MB idle instead of about 44 MB, starts in milliseconds, and needs no Node.js or npm. Install it with `curl -fsSL https://tools.minkaworks.com/mcptocodemode/install | sh`, `cargo install --git https://github.com/minkaworks/mcptocodemode`, or a binary from the GitHub release.
+- The tools, their arguments and results, config discovery, the tool cache, the registry index, and the OAuth sign-ins in `~/.config/mcptocodemode/oauth` are unchanged. Existing configs and sign-ins keep working without logging in again.
+- A server whose tools are cached starts when code first calls it, instead of in the background at startup. `--prewarm` restores the old behavior. `--lazy` is still accepted and changes nothing.
+- `setup` configures agents to start the installed binary by its absolute path. `--npx` still writes `npx -y mcptocodemode`, which runs the last npm release.
+- Messages that suggest a command say `mcptocodemode login` and `mcptocodemode add` instead of `npx mcptocodemode ...`.
+- The binary answers to `cm` when started under that name, for example through a symlink.
+- The sandbox runs QuickJS-ng through rquickjs instead of quickjs-emscripten. Limits, blob handles, `state`, and error shapes are the same. The text of JavaScript engine errors, such as syntax errors, can differ.
+
+### Removed
+
+- The npm package and its TypeScript library API. `mcptocodemode@0.6.1` stays on npm. The Rust crate exposes the same pieces (`CodeMode`, `UpstreamPool`, `CodeModeServer`) without a stability promise yet.
+- The Node.js measurement scripts in `scripts/`. `REPORT.md` describes the 0.6 measurements; they are in the history at `v0.6.1`.
+
 ## [0.6.1] - 2026-11-26
 
 ### Changed
@@ -186,7 +203,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A reference config for the official servers in [modelcontextprotocol/servers](https://github.com/modelcontextprotocol/servers).
 - [REPORT.md](REPORT.md) and `pnpm measure`, comparing flat MCP, an inline SDK, and progressive Code Mode.
 
-[Unreleased]: https://github.com/minkaworks/mcptocodemode/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/minkaworks/mcptocodemode/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/minkaworks/mcptocodemode/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/minkaworks/mcptocodemode/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/minkaworks/mcptocodemode/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/minkaworks/mcptocodemode/compare/v0.5.0...v0.5.1

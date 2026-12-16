@@ -15,19 +15,19 @@ It skips its own entry. It accepts standard `mcpServers` JSON, VS Code `servers`
 | Option | Effect |
 | --- | --- |
 | `--config file` | Use only these files. Repeatable. `CODEMODE_CONFIG` sets one. |
-| `--lazy` | Don't launch a cached server until code calls it. |
+| `--prewarm` | Start servers with cached tools in the background right away, instead of on their first call. |
 | `--read-only` | Refuse methods their server does not mark read-only. Same as `CODEMODE_READ_ONLY=1`. |
 | `--allow server.method` | With `--read-only`, permit one method, or a whole server with `server.*`. Repeatable. |
 | `--registry` | Let the model find and install servers from the MCP registry. Same as `CODEMODE_REGISTRY=1`. |
 | `--no-cache` | Don't read or write the tool cache. Same as `CODEMODE_CACHE=0`. |
 | `CODEMODE_CACHE_DIR` | Where tool lists are cached. Default `~/.cache/mcptocodemode`. |
 
-Servers connect in parallel. One that fails, or doesn't answer within 60 seconds, is skipped and the rest load. Tool lists are cached per server config hash, without credentials, so the next start answers at once while servers reconnect in the background. `cm list` refreshes the cache.
+Servers connect in parallel. One that fails, or doesn't answer within 60 seconds, is skipped and the rest load. Tool lists are cached per server config hash, without credentials, so the next start answers at once and a cached server starts when code first calls it. With `--prewarm` they reconnect in the background instead. `cm list` refreshes the cache.
 
 ## Read-only mode
 
 ```bash
-npx -y mcptocodemode serve --read-only --allow memory.create_entities
+mcptocodemode serve --read-only --allow memory.create_entities
 ```
 
 A call goes upstream only when its server marks the method `readOnlyHint`, or when `--allow` names it. Resources and prompts always go through. Anything else fails inside the program, before it reaches the server, with a message naming the `--allow` flag. In return `execute` is announced as read-only, so agents like Codex stop asking before each run.

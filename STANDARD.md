@@ -121,8 +121,6 @@ A project does not grow a feature so that a template has something to describe.
 
 Exceptions: none.
 
-Node.js majors in CI on revision 2: 20, 22, 24, and 26. The rule that produced that list is in the CI section. Node.js 20 stopped receiving security fixes on 30 April 2026 and remains only because `engines` says `>=20`.
-
-The registry is npm. The environment is `npm`. The release helper is `scripts/release.mjs` (`notes` and `check`). Revision 2 added the Releases section, the package check in CI, and the SHA pin for a workflow that publishes.
+Since 0.7.0 this repository is a Rust crate, and the Node.js rules map as follows. CI runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test --locked` on stable Rust on Linux, macOS and Windows; there is no Node.js matrix. The lockfile is `Cargo.lock`. The release publishes binaries to the GitHub release, not to a package registry, so trusted publishing, staging and a registry environment do not apply; the workflow checks the tag against `Cargo.toml` and `CHANGELOG.md` and pins its actions to commits. There is no release helper script.
 
 The protocol contract is `SPEC.md`. This file does not change it.

@@ -1,87 +1,125 @@
 name: Release
 
-# Pushing a tag vX.Y.Z on a commit of main stages that version on npm with
-# provenance and creates the GitHub release from CHANGELOG.md. No npm token is
-# stored: npm trusts this workflow through OIDC (trusted publishing). A staged
-# version goes live when a maintainer approves it with their passkey, on
-# npmjs.com or with `npm stage approve <id>`.
-# A prerelease tag such as v0.3.0-rc.1 publishes under the npm tag `next`, so
-# `latest` does not move, and its GitHub release is marked as a prerelease.
+# Pushing a tag vX.Y.Z on a commit of main builds the binary for five targets
+# and attaches mcptocodemode-<target>.tar.gz (or .zip on Windows) and
+# SHA256SUMS to the GitHub release, whose notes come from CHANGELOG.md.
+# The install script at tools.minkaworks.com downloads these assets and checks
+# them against SHA256SUMS. This workflow publishes, so actions are pinned to a
+# commit. Rerunning it for a tag skips the release that exists and replaces
+# the assets.
 
 on:
   push:
-    tags: ["v*.*.*"]
+    tags: ["v*"]
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Publish ${{ github.ref_name }}
+  create:
     runs-on: ubuntu-latest
-    environment:
-      name: npm
-      url: https://www.npmjs.com/package/mcptocodemode
-    permissions:
-      contents: write # create the GitHub release
-      id-token: write # npm trusted publishing and provenance
     steps:
-      # This workflow publishes, so actions are pinned to a commit. Dependabot bumps them.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: package.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-          check-latest: true
-          registry-url: https://registry.npmjs.org
-      - name: npm with staged publishing
-        run: npm install -g npm@11.20.0
       - name: Tag is on main
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - name: Install
-        run: bun install --frozen-lockfile
-      - name: Typecheck
-        run: bun run typecheck
-      - name: Test
-        run: bun run test
-      - name: Build
-        run: bun run build
-      - name: Check version, changelog, and package contents
-        run: node scripts/release.mjs check "$GITHUB_REF_NAME"
-      - name: Stage on npm
+      - name: Tag matches the Cargo version and CHANGELOG.md
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          if [ "$(npm view "mcptocodemode@$version" version 2>/dev/null)" = "$version" ]; then
-            echo "mcptocodemode@$version is already on npm"
-          elif npm stage list mcptocodemode 2>/dev/null | grep -qF "$version"; then
-            echo "mcptocodemode@$version is already staged"
-          else
-            case "$version" in
-              *-*) npm stage publish --provenance --access public --tag next ;;
-              *) npm stage publish --provenance --access public ;;
-            esac
-            echo "Staged mcptocodemode@$version. Approve it on https://www.npmjs.com/package/mcptocodemode or with npm stage approve." >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: GitHub release
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "Cargo.toml has $version, tag is $GITHUB_REF_NAME"; exit 1; }
+          case "$version" in
+            *-*) ;;
+            *)
+              grep -Eq "^## \[$version\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md || { echo "CHANGELOG.md has no dated section for $version"; exit 1; }
+              grep -q "^\[$version\]: " CHANGELOG.md || { echo "CHANGELOG.md has no link for $version"; exit 1; }
+              ;;
+          esac
+      - name: Create the GitHub release for this tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "Release $GITHUB_REF_NAME already exists"
-          else
-            version="${GITHUB_REF_NAME#v}"
-            node scripts/release.mjs notes "$version" > "$RUNNER_TEMP/notes.md"
-            case "$version" in
-              *-*) prerelease=--prerelease ;;
-              *) prerelease= ;;
-            esac
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$version" --notes-file "$RUNNER_TEMP/notes.md" $prerelease
+            exit 0
           fi
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          case "$version" in
+            *-*) prerelease=--prerelease ;;
+            *) prerelease= ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$version" --notes-file "$RUNNER_TEMP/notes.md" $prerelease
+
+  build:
+    needs: create
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build the release binary
+        run: cargo build --release --locked --bin mcptocodemode --target ${{ matrix.target }}
+      - name: Smoke-test the binary on its native runner
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          bin="target/${{ matrix.target }}/release/mcptocodemode"
+          out="$("$bin" --version)"
+          test "$out" = "mcptocodemode ${GITHUB_REF_NAME#v}" || { echo "version mismatch: $out vs $GITHUB_REF_NAME"; exit 1; }
+          "$bin" demo --json > /dev/null
+      - name: Package mcptocodemode-${{ matrix.target }}.tar.gz
+        if: runner.os != 'Windows'
+        run: |
+          tar -czf "mcptocodemode-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" mcptocodemode
+          echo "ASSET=mcptocodemode-${{ matrix.target }}.tar.gz" >> "$GITHUB_ENV"
+      - name: Package mcptocodemode-x86_64-pc-windows-msvc.zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "target/${{ matrix.target }}/release/mcptocodemode.exe" -DestinationPath "mcptocodemode-${{ matrix.target }}.zip"
+          "ASSET=mcptocodemode-${{ matrix.target }}.zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Upload the release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir assets
+          gh release download "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --dir assets --pattern 'mcptocodemode-*'
+          count=$(ls assets | wc -l)
+          test "$count" -eq 5 || { echo "expected 5 archives, found $count"; ls assets; exit 1; }
+          (cd assets && sha256sum mcptocodemode-* > SHA256SUMS && cat SHA256SUMS)
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" assets/SHA256SUMS --clobber

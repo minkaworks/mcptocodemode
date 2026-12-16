@@ -1,0 +1,48 @@
+[package]
+name = "mcptocodemode"
+version = "0.7.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Put every MCP server behind 3 tools and a QuickJS sandbox, for any MCP client."
+license = "MIT"
+repository = "https://github.com/minkaworks/mcptocodemode"
+homepage = "https://github.com/minkaworks/mcptocodemode#readme"
+readme = "README.md"
+keywords = ["mcp", "model-context-protocol", "code-mode", "quickjs", "sandbox"]
+categories = ["command-line-utilities", "development-tools"]
+default-run = "mcptocodemode"
+
+[lib]
+name = "mcptocodemode"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mcptocodemode"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23.1"
+cliclack = "0.5.8"
+getrandom = "0.4.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json"] }
+rquickjs = "0.15.0"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["rt", "macros", "process", "io-util", "io-std", "sync", "time", "net", "fs", "signal"] }
+toml = { version = "1.2.3", features = ["preserve_order"] }
+url = "2.5.9"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tiny_http = "0.12.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
