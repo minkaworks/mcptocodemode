@@ -36,14 +36,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A boxed, sendable future.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
-/// Install the TLS crypto provider once. Every HTTP client goes through this.
+/// Install the TLS crypto provider once and reuse a shared HTTP client pool.
 pub fn http_client() -> reqwest::Client {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // ring keeps the build free of a C toolchain on every target. It has no
-        // post-quantum key exchange, which MCP endpoints do not require.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-    reqwest::Client::builder().user_agent(concat!("mcptocodemode/", env!("CARGO_PKG_VERSION"))).build().expect("HTTP client")
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            // ring keeps the build free of a C toolchain on every target. It has no
+            // post-quantum key exchange, which MCP endpoints do not require.
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            reqwest::Client::builder().user_agent(concat!("mcptocodemode/", env!("CARGO_PKG_VERSION"))).build().expect("HTTP client")
+        })
+        .clone()
 }

@@ -277,11 +277,14 @@ impl RegistryClient {
         };
         self.load().await;
         let started_at = crate::cache::iso_now();
-        let (full, stored, mut raw) = {
+        let (full, stored, initial_raw) = {
             let state = self.inner.state.lock().await;
             let full = state.index.is_none() || state.stored_since.is_none();
             (full, state.stored_since.clone(), if full { Vec::new() } else { state.raw.clone() })
         };
+        let mut slots: Vec<Option<(String, Value)>> = initial_raw.into_iter().map(Some).collect();
+        let mut index_by_name: HashMap<String, usize> =
+            slots.iter().enumerate().filter_map(|(i, slot)| slot.as_ref().map(|(n, _)| (n.clone(), i))).collect();
         let mut cursor: Option<String> = None;
         let mut seen = 0;
         loop {
@@ -302,16 +305,19 @@ impl RegistryClient {
                     .pointer("/_meta/io.modelcontextprotocol.registry~1official/status")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
-                let at = raw.iter().position(|(n, _)| n == name);
                 if status.is_some_and(|s| s != "active") {
-                    if let Some(at) = at {
-                        raw.remove(at);
+                    if let Some(at) = index_by_name.remove(name) {
+                        slots[at] = None;
                     }
                 } else {
                     let compacted = compact(server);
-                    match at {
-                        Some(at) => raw[at].1 = compacted,
-                        None => raw.push((name.to_string(), compacted)),
+                    match index_by_name.get(name).copied() {
+                        Some(at) => slots[at] = Some((name.to_string(), compacted)),
+                        None => {
+                            let at = slots.len();
+                            slots.push(Some((name.to_string(), compacted)));
+                            index_by_name.insert(name.to_string(), at);
+                        }
                     }
                 }
             }
@@ -324,6 +330,7 @@ impl RegistryClient {
                 break;
             }
         }
+        let raw: Vec<(String, Value)> = slots.into_iter().flatten().collect();
         let count = raw.len();
         let file = json!({
             "format": INDEX_FORMAT,
@@ -367,12 +374,17 @@ impl RegistryClient {
             return;
         }
         let Some(servers) = parsed.get("servers").and_then(Value::as_array) else { return };
-        let mut raw: Vec<(String, Value)> = Vec::new();
+        let mut raw: Vec<(String, Value)> = Vec::with_capacity(servers.len());
+        let mut index_by_name: HashMap<String, usize> = HashMap::with_capacity(servers.len());
         for server in servers {
             let name = server.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-            match raw.iter().position(|(n, _)| *n == name) {
+            match index_by_name.get(&name).copied() {
                 Some(at) => raw[at].1 = server.clone(),
-                None => raw.push((name, server.clone())),
+                None => {
+                    let at = raw.len();
+                    index_by_name.insert(name.clone(), at);
+                    raw.push((name, server.clone()));
+                }
             }
         }
         let synced = parsed.get("syncedAt").and_then(Value::as_str).unwrap_or_default().to_string();
