@@ -71,6 +71,10 @@ pub fn search_catalog(catalog: &Catalog, query: &str, options: SearchOptions<'_>
             entry.insert("name".into(), server.name.clone().into());
             entry.insert("ident".into(), server.ident.clone().into());
             entry.insert("toolCount".into(), (server.tools.iter().filter(|tool| tool.kind != ToolKind::Protocol).count() as u64).into());
+            if server.connecting() {
+                // Its tools are unknown, which is not the same as having none.
+                entry.insert("connecting".into(), true.into());
+            }
             if let Some(error) = &server.error {
                 entry.insert("error".into(), error.clone().into());
             }

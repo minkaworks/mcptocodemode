@@ -178,6 +178,23 @@ impl UpstreamPool {
         let _ = rx.wait_for(|ready| *ready).await;
     }
 
+    /// Settles when one server, by name or ident, has connected or failed. With
+    /// no server, or one that is not in the pool, that is every server.
+    pub async fn ready_for(&self, server: Option<&str>) {
+        let Some(server) = server else { return self.ready().await };
+        let find = || find_server(&self.inner.catalog.read().unwrap(), server).map(|s| (s.ident.clone(), s.connecting()));
+        if let Some((ident, true)) = find() {
+            let entry = self.inner.entries.lock().unwrap().iter().find(|e| e.ident == ident).cloned();
+            if let Some(entry) = entry {
+                let _ = self.open(&entry).await;
+            }
+        }
+        // Unknown, or this server's own entry, now dropped. The error lists the known servers.
+        if find().is_none() {
+            self.ready().await;
+        }
+    }
+
     /// Servers that failed to connect so far, in config order.
     pub fn failures(&self) -> Vec<ConnectFailure> {
         let catalog = self.inner.catalog.read().unwrap();

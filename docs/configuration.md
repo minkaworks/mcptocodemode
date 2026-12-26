@@ -22,7 +22,7 @@ It skips its own entry. It accepts standard `mcpServers` JSON, VS Code `servers`
 | `--no-cache` | Don't read or write the tool cache. Same as `CODEMODE_CACHE=0`. |
 | `CODEMODE_CACHE_DIR` | Where tool lists are cached. Default `~/.cache/mcptocodemode`. |
 
-Servers connect in parallel. One that fails, or doesn't answer within 60 seconds, is skipped and the rest load. Tool lists are cached per server config hash, without credentials, so the next start answers at once and a cached server starts when code first calls it. With `--prewarm` they reconnect in the background instead. `cm list` refreshes the cache.
+Servers connect in parallel. One that fails, or doesn't answer within 60 seconds, is skipped and the rest load. A request waits only for the servers it uses, so a slow one delays only its own calls and searches across every server. Tool lists are cached per server config hash, without credentials, so the next start answers at once and a cached server starts when code first calls it. With `--prewarm` they reconnect in the background instead. `cm list` refreshes the cache.
 
 ## Read-only mode
 

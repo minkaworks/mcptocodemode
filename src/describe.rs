@@ -45,15 +45,19 @@ fn indent(block: &str) -> String {
 const PROTOCOL_GROUPS: [&str; 2] = ["resources", "prompts"];
 const SERVER_CHAR_BUDGET: usize = 24_000;
 
+/// The server part of a describe target.
+pub fn target_server(target: &str) -> &str {
+    let trimmed = target.trim();
+    trimmed.split_once('.').map_or(trimmed, |(server, _)| server)
+}
+
 pub fn describe_target(catalog: &Catalog, target: &str) -> Result<String, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("describe needs a target like \"notes\" or \"notes.get\"".into());
     }
-    let (server_name, method_name) = match trimmed.find('.') {
-        Some(dot) => (&trimmed[..dot], Some(&trimmed[dot + 1..])),
-        None => (trimmed, None),
-    };
+    let server_name = target_server(trimmed);
+    let method_name = trimmed.split_once('.').map(|(_, method)| method);
     let Some(server) = find_server(catalog, server_name) else {
         let known: Vec<&str> = catalog.servers.iter().map(|s| s.ident.as_str()).collect();
         let known = if known.is_empty() { "(none)".to_string() } else { known.join(", ") };
