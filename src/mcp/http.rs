@@ -5,7 +5,7 @@ use super::{Channel, Incoming, Transport};
 use crate::BoxFuture;
 use crate::error::{Error, Kind, Result};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
@@ -50,10 +50,55 @@ struct Streamable {
     session_id: Mutex<Option<String>>,
     protocol_version: Mutex<Option<String>>,
     incoming: mpsc::UnboundedSender<Incoming>,
+    posts: Arc<Mutex<Posts>>,
 }
+
+/// The POSTs still open, and the requests whose stream ended while others were open.
+#[derive(Default)]
+struct Posts {
+    open: usize,
+    ended: Vec<Value>,
+}
+
+/// One POST and the stream it returned. An answer belongs on the stream of its own request, and this client neither
+/// resumes a stream nor opens a GET one. A server that misroutes answers can still use another open POST, so a request
+/// whose stream ended fails when the last open POST does.
+struct OpenPost {
+    posts: Arc<Mutex<Posts>>,
+    incoming: mpsc::UnboundedSender<Incoming>,
+}
+
+impl OpenPost {
+    fn new(posts: &Arc<Mutex<Posts>>, incoming: &mpsc::UnboundedSender<Incoming>) -> Self {
+        posts.lock().unwrap().open += 1;
+        OpenPost { posts: posts.clone(), incoming: incoming.clone() }
+    }
+
+    /// The stream answering request `id` ended, with its answer or without.
+    fn stream_ended(&self, id: Value) {
+        self.posts.lock().unwrap().ended.push(id);
+    }
+}
+
+impl Drop for OpenPost {
+    fn drop(&mut self) {
+        let mut posts = self.posts.lock().unwrap();
+        posts.open -= 1;
+        if posts.open == 0 {
+            for id in posts.ended.drain(..) {
+                // Nobody waits for an id that was answered, so its error goes nowhere.
+                let error = super::RpcError::new(-32000, STREAM_ENDED).to_json();
+                let _ = self.incoming.send(Incoming::Message(json!({ "jsonrpc": "2.0", "id": id, "error": error })));
+            }
+        }
+    }
+}
+
+const STREAM_ENDED: &str = "The server closed the response stream without an answer. The request may have run";
 
 impl Streamable {
     async fn post(&self, message: &Value) -> Result<()> {
+        let open = OpenPost::new(&self.posts, &self.incoming);
         let mut retried = false;
         loop {
             let mut request = self
@@ -98,7 +143,13 @@ impl Streamable {
             let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_lowercase();
             if content_type.contains("text/event-stream") {
                 let incoming = self.incoming.clone();
-                tokio::spawn(read_events(response, incoming, None));
+                let request = message.get("method").and(message.get("id")).cloned();
+                tokio::spawn(async move {
+                    read_events(response, incoming, None).await;
+                    if let Some(id) = request {
+                        open.stream_ended(id);
+                    }
+                });
                 return Ok(());
             }
             if content_type.contains("application/json") {
@@ -137,6 +188,7 @@ async fn read_events(
     incoming: mpsc::UnboundedSender<Incoming>,
     mut endpoint: Option<oneshot::Sender<String>>,
 ) {
+    let legacy = endpoint.is_some();
     let mut parser = Parser::default();
     while let Ok(Some(chunk)) = response.chunk().await {
         for event in parser.push(&chunk) {
@@ -154,7 +206,7 @@ async fn read_events(
             }
         }
     }
-    if endpoint.is_some() {
+    if legacy {
         // Legacy SSE: the stream is the connection.
         let _ = incoming.send(Incoming::Closed(super::peer::CONNECTION_CLOSED.into()));
     }
@@ -190,6 +242,7 @@ pub fn streamable(options: RemoteOptions) -> Result<Channel> {
         session_id: Mutex::new(None),
         protocol_version: Mutex::new(None),
         incoming: tx,
+        posts: Arc::default(),
     };
     Ok(Channel { transport: Arc::new(StreamableTransport(Arc::new(inner))), incoming: rx })
 }

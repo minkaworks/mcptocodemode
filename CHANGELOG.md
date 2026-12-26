@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - Reading a large answer from a remote server takes time in proportion to its size. The event stream parser searched the whole buffer again for every chunk that arrived.
+- A call to a remote server fails at once when the server closes the response stream without an answer. It used to wait until the run timed out, which also lost the session's `state`. The call is not sent again. With legacy SSE, losing the stream now closes the connection, as intended.
 
 ## [0.7.0] - 2026-12-15
 
