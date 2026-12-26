@@ -18,6 +18,7 @@ use mcptocodemode::upstream::{LoginOptions, PoolOptions, UpstreamPool, login, lo
 use mcptocodemode::{VERSION, agents::AgentEnvironment};
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct Args {
     argv: Vec<String>,
@@ -304,6 +305,9 @@ async fn open_pool(
     Ok((pool, mode))
 }
 
+/// How long the first search waits for recent registry changes before it answers from the stored index.
+const REGISTRY_REFRESH_WAIT: Duration = Duration::from_secs(2);
+
 fn registry_client(sync_on_search: bool) -> RegistryClient {
     let env = process_env();
     RegistryClient::new(RegistryOptions {
@@ -323,8 +327,10 @@ async fn serve(args: &Args) -> Result<i32, String> {
         return Ok(0);
     }
     let registry = registry_on(args, &env).then(|| registry_client(true));
-    if let Some(registry) = &registry {
-        // The first sync downloads the whole registry. Search says so until it is done.
+    if let Some(registry) = &registry
+        && !registry.has_index_file()
+    {
+        // The first sync downloads the whole registry. With an index, nothing is read until a search needs it.
         let registry = registry.clone();
         tokio::spawn(async move {
             if let Err(error) = registry.sync(None).await {
@@ -342,6 +348,7 @@ async fn serve(args: &Args) -> Result<i32, String> {
             let registry = search_registry.clone();
             Box::pin(async move {
                 let env = process_env();
+                registry.refresh_once(REGISTRY_REFRESH_WAIT).await;
                 let found = registry.search(&query, 5).await.map_err(|e| e.message)?;
                 Ok(found.iter().map(|s| available_server(s, &env)).collect())
             })
