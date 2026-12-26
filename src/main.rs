@@ -10,7 +10,7 @@ use mcptocodemode::mcp::server::serve as serve_mcp;
 use mcptocodemode::oauth::{Opener, open_browser};
 use mcptocodemode::policy::read_only_policy;
 use mcptocodemode::registry::{RegistryClient, RegistryOptions, available_server, is_vendor};
-use mcptocodemode::server::{BareServer, CodeModeServer, CodeModeServerOptions, Ready, confirm_install};
+use mcptocodemode::server::{BareServer, CodeModeServer, CodeModeServerOptions, confirm_install};
 use mcptocodemode::setup::{Launch, SetupOptions, run_setup};
 use mcptocodemode::types::{Limits, ToolKind};
 use mcptocodemode::ui::{self, Spinner, bold, cyan, dim, green, inverse};
@@ -294,6 +294,11 @@ async fn open_pool(
     if read_only(args, &env) {
         mode_options.before_call = Some(read_only_policy(pool.catalog(), &args.flags("--allow")));
     }
+    let wait_pool = pool.clone();
+    mode_options.wait_for = Some(Arc::new(move |server| {
+        let pool = wait_pool.clone();
+        Box::pin(async move { pool.ready_for(server.as_deref()).await })
+    }));
     let dispatch_pool = pool.clone();
     let max_result = limits.max_result_chars;
     let dispatcher: RawDispatcher = Arc::new(move |call, blobs| {
@@ -384,16 +389,8 @@ async fn serve(args: &Args) -> Result<i32, String> {
         }
     })
     .await?;
-    let ready_pool = pool.clone();
-    let ready: Ready = Arc::new(move || {
-        let pool = ready_pool.clone();
-        Box::pin(async move { pool.ready().await })
-    });
-    let server = CodeModeServer::new(
-        mode.clone(),
-        Some(ready),
-        CodeModeServerOptions { read_only: read_only(args, &env), registry: registry.is_some() },
-    );
+    let server =
+        CodeModeServer::new(mode.clone(), CodeModeServerOptions { read_only: read_only(args, &env), registry: registry.is_some() });
     let handler = Arc::new(server.with_session_slot(session_slot));
     tokio::select! {
         _ = serve_mcp(mcptocodemode::mcp::stdio::own_stdio(), handler) => {}
