@@ -2,6 +2,7 @@
 
 use crate::BoxFuture;
 use crate::codemode::CodeMode;
+use crate::describe::target_server;
 use crate::install::InstallRequest;
 use crate::mcp::RpcError;
 use crate::mcp::server::{Handler, Session};
@@ -21,12 +22,8 @@ pub struct CodeModeServerOptions {
     pub registry: bool,
 }
 
-/// Settles when the catalog is complete. Each tool call waits for it.
-pub type Ready = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
-
 pub struct CodeModeServer {
     mode: Arc<CodeMode>,
-    ready: Option<Ready>,
     tools: Value,
     /// The connected client, once it has sent a request. Install confirmations go through it.
     session: Arc<OnceLock<Arc<Session>>>,
@@ -138,8 +135,8 @@ pub fn tool_definitions(options: &CodeModeServerOptions) -> Value {
 }
 
 impl CodeModeServer {
-    pub fn new(mode: Arc<CodeMode>, ready: Option<Ready>, options: CodeModeServerOptions) -> Self {
-        CodeModeServer { mode, ready, tools: tool_definitions(&options), session: Arc::default() }
+    pub fn new(mode: Arc<CodeMode>, options: CodeModeServerOptions) -> Self {
+        CodeModeServer { mode, tools: tool_definitions(&options), session: Arc::default() }
     }
 
     /// Record the client session in `slot` when the first request arrives.
@@ -172,15 +169,13 @@ impl CodeModeServer {
         if let Err(message) = checked {
             return Ok(error_result(&format!("MCP error -32602: Input validation error: Invalid arguments for tool {name}: {message}")));
         }
-        if let Some(ready) = &self.ready {
-            ready().await;
-        }
         let text = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
         match name {
             "search" => {
                 let query = text("query");
                 let server = args.get("server").and_then(Value::as_str);
                 let limit = args.get("limit").and_then(Value::as_f64).map(|n| n as i64);
+                self.mode.wait_for(server.filter(|name| !name.is_empty())).await;
                 match self.mode.search(&query, server, limit) {
                     Ok(mut local) => {
                         if let Some(extra) = self.mode.discover(&query).await {
@@ -193,6 +188,7 @@ impl CodeModeServer {
             }
             "describe" => {
                 let target = text("target");
+                self.mode.wait_for(Some(target_server(&target))).await;
                 match self.mode.describe(&target) {
                     Ok(typescript) => Ok(json!({
                         "content": [{ "type": "text", "text": typescript }],
@@ -203,6 +199,7 @@ impl CodeModeServer {
             }
             _ => {
                 let code = text("code");
+                self.mode.wait_for_code(&code).await;
                 let timeout = args.get("timeout_ms").and_then(Value::as_f64).map(|n| n as u64);
                 let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
                 let result = self.mode.execute(&code, timeout, reset).await;
@@ -229,12 +226,7 @@ impl Handler for CodeModeServer {
                 Box::pin(async move { Ok(json!({ "tools": tools })) })
             }
             "tools/call" => {
-                let me = CodeModeServer {
-                    mode: self.mode.clone(),
-                    ready: self.ready.clone(),
-                    tools: Value::Null,
-                    session: self.session.clone(),
-                };
+                let me = CodeModeServer { mode: self.mode.clone(), tools: Value::Null, session: self.session.clone() };
                 Box::pin(async move { me.call_tool(params).await })
             }
             _ => Box::pin(async { Err(RpcError::method_not_found()) }),

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- `search` with a `server`, `describe`, and `execute` wait only for the servers they use, instead of every server without cached tools. A server that does not answer no longer holds up the others for 60 seconds. `search` across every server still waits for all of them. A server that is still connecting is listed with `connecting: true`.
+
 ## [0.7.0] - 2026-12-15
 
 ### Changed
