@@ -14,6 +14,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nobody debugs the CI binaries. Writing debug info for the test binaries took a third of the Windows job.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   check:
