@@ -51,7 +51,7 @@ Anyone can publish to the registry, so `find` tags what it can vouch for:
 
 `add` shows the publisher, the command, and the variables it reads, asks you, and saves the server to `~/.config/mcptocodemode/servers.json`. Variables are saved as `${NAME}`, never their values.
 
-With `serve --registry`, the model can do the same: `search` also lists `available` servers, and `await codemode.install("io.github.acme/notes")` installs one after your agent asks you to confirm. It connects without a restart. Queries go to the registry only while the local index is being built, which is why the flag is off by default.
+With `serve --registry`, the model can do the same: `search` also lists `available` servers, and `await codemode.install("io.github.acme/notes")` installs one after your agent asks you to confirm. It connects without a restart. The local index is read on the first search, which also fetches recent changes; the first session without one downloads it in the background. Queries go to the registry only while the local index is being built, which is why the flag is off by default.
 
 ## Remote servers with sign-in
 

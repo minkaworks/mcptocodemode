@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- `serve --registry` reads the local registry index when a search first needs it, instead of loading and rewriting it in every session. The first search also fetches what changed since the last sync and waits up to 2 seconds for it. With today's registry (about 105,000 servers), a session that never searches takes about 8 MB instead of more than 1 GB, and one that searched takes about 170 MB. A sync that finds nothing new no longer rewrites the file. The file format is unchanged.
+
 ## [0.7.0] - 2026-12-15
 
 ### Changed
