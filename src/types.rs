@@ -72,6 +72,13 @@ pub struct ServerNamespace {
     pub error: Option<String>,
 }
 
+impl ServerNamespace {
+    /// Not connected and not failed yet. Every other server has its protocol methods or an error.
+    pub fn connecting(&self) -> bool {
+        self.tools.is_empty() && self.error.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub servers: Vec<ServerNamespace>,

@@ -11,6 +11,8 @@ use mcptocodemode::install::{InstallContext, config_entry, install_server, local
 use mcptocodemode::mcp::client::Client;
 use mcptocodemode::mcp::memory::linked_pair;
 use mcptocodemode::registry::{InstallKind, InstallOption, Need, Publisher, RegistryServer};
+use mcptocodemode::sandbox::WaitFor;
+use mcptocodemode::server::{CodeModeServer, CodeModeServerOptions};
 use mcptocodemode::types::{ListedTool, shared};
 use mcptocodemode::upstream::{
     DEPTH_ENV, PoolOptions, UpstreamPool, call_upstream_tool, child_env, list_all_tools, nesting_depth, value_from_tool_result,
@@ -448,4 +450,167 @@ fn names_a_server_by_its_short_name_or_by_its_publisher() {
     assert_eq!(local_name_of("com.notion/mcp"), "notion");
     assert_eq!(local_name_of("com.stripe/mcp"), "stripe");
     assert_eq!(local_name_of("io.github.acme/server"), "acme");
+}
+
+// Servers that are still connecting.
+
+/// A client of `serve`'s three tools over a pool where `silent` never answers.
+struct Waiting {
+    pool: UpstreamPool,
+    mode: Arc<CodeMode>,
+    client: Client,
+}
+
+async fn waiting(specs: Vec<ServerSpec>, options: PoolOptions) -> Waiting {
+    let pool = UpstreamPool::start(specs, options);
+    let (wait_pool, call_pool) = (pool.clone(), pool.clone());
+    let dispatcher: RawDispatcher = Arc::new(move |call, blobs| {
+        let pool = call_pool.clone();
+        Box::pin(async move { pool.call(&call, 20_000, Some(&blobs)).await.map_err(|e| e.message) })
+    });
+    let wait_for: WaitFor = Arc::new(move |server| {
+        let pool = wait_pool.clone();
+        Box::pin(async move { pool.ready_for(server.as_deref()).await })
+    });
+    let mode = Arc::new(CodeMode::new(pool.catalog(), dispatcher, CodeModeOptions { wait_for: Some(wait_for), ..Default::default() }));
+    let (client_side, server_side) = linked_pair();
+    tokio::spawn(mcptocodemode::mcp::server::serve(
+        server_side,
+        Arc::new(CodeModeServer::new(mode.clone(), CodeModeServerOptions::default())),
+    ));
+    let client = Client::connect(client_side, "test", "0").await.unwrap();
+    Waiting { pool, mode, client }
+}
+
+impl Waiting {
+    /// One tool call. `None` when it is still waiting after a while.
+    async fn call(&self, tool: &str, arguments: Value, wait: Duration) -> Option<Value> {
+        let answer = tokio::time::timeout(wait, self.client.call_tool(tool, arguments.as_object().unwrap())).await.ok()?;
+        Some(answer.unwrap())
+    }
+
+    /// The same, for a call that must not wait for `silent`.
+    async fn now(&self, tool: &str, arguments: Value) -> Value {
+        let answer = self.call(tool, arguments, Duration::from_secs(20)).await.expect("waited for a server it does not use");
+        assert!(self.connecting("silent"));
+        answer
+    }
+
+    fn connecting(&self, name: &str) -> bool {
+        self.pool.catalog().read().unwrap().servers.iter().any(|s| s.name == name && s.connecting())
+    }
+
+    async fn close(self) {
+        self.mode.close();
+        self.pool.close().await;
+    }
+}
+
+fn silent() -> ServerSpec {
+    common::fixture("silent", "silent")
+}
+
+fn gated(name: &str, gate: &std::path::Path) -> ServerSpec {
+    let mut spec = common::fixture(name, "gated");
+    spec.env = Some(vec![("FIXTURE_GATE".into(), gate.to_string_lossy().into_owned())]);
+    spec
+}
+
+#[tokio::test]
+async fn a_request_waits_only_for_the_servers_it_uses() {
+    let w = waiting(vec![silent(), common::tiny()], PoolOptions::default()).await;
+    let found = w.now("search", json!({ "query": "ping", "server": "tiny" })).await["structuredContent"].clone();
+    assert_eq!(found["hits"][0]["method"], "ping");
+    // A server whose tools are not known yet does not read as one without tools.
+    assert_eq!(found["servers"][0], json!({ "name": "silent", "ident": "silent", "toolCount": 0, "connecting": true }));
+    assert_eq!(found["servers"][1], json!({ "name": "tiny", "ident": "tiny", "toolCount": 1 }));
+    let described = w.now("describe", json!({ "target": "tiny.ping" })).await;
+    assert!(described.to_string().contains("tiny.ping"), "{described}");
+    for code in [
+        "return await tiny.ping();",
+        r#"const { search } = codemode; const [hit] = (await search("ping", { server: "tiny" })).hits; await codemode.describe("tiny"); return await tiny[hit.method]();"#,
+    ] {
+        let ran = w.now("execute", json!({ "code": code })).await;
+        assert_eq!(ran["structuredContent"]["result"], json!({ "ok": true }), "{ran}");
+    }
+    w.close().await;
+}
+
+#[tokio::test]
+async fn a_request_about_every_server_waits_for_all_of_them() {
+    let w = waiting(vec![silent(), common::tiny()], PoolOptions::default()).await;
+    assert!(w.call("describe", json!({ "target": "tiny" }), Duration::from_secs(20)).await.is_some());
+    let short = Duration::from_millis(300);
+    assert!(w.call("search", json!({ "query": "ping" }), short).await.is_none());
+    assert!(w.call("search", json!({ "query": "ping", "server": "" }), short).await.is_none());
+    // The error lists the known servers, so it waits too.
+    assert!(w.call("describe", json!({ "target": "nope.x" }), short).await.is_none());
+    assert!(w.call("execute", json!({ "code": "return silent.x()" }), short).await.is_none());
+    assert!(w.call("execute", json!({ "code": "return Object.keys(globalThis)" }), short).await.is_none());
+    assert!(w.call("execute", json!({ "code": r#"return await codemode.search("ping")"# }), short).await.is_none());
+    // Blocked inside the program, not before it. Closing the session ends the wait.
+    assert!(w.call("execute", json!({ "code": r#"const { search } = codemode; return await search("ping")"# }), short).await.is_none());
+    let started = Instant::now();
+    w.close().await;
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[tokio::test]
+async fn a_program_that_reaches_a_server_without_naming_it_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("open");
+    let w = waiting(vec![gated("late", &gate), silent(), common::tiny()], PoolOptions::default()).await;
+    let ran = w.now("execute", json!({ "code": r#"state.get = (a, b) => eval(a + b); return await tiny.ping();"# })).await;
+    assert_eq!(ran["structuredContent"]["ok"], true, "{ran}");
+    assert!(w.connecting("late"));
+    let opener = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        std::fs::write(gate, "").unwrap();
+    });
+    // The wait is longer than the run's own time budget and does not spend it.
+    let code =
+        r#"const ns = state.get("la", "te"); return { keys: Object.keys(ns), pong: await ns.ping(), same: state.get("la", "te") === ns };"#;
+    let ran = w.now("execute", json!({ "code": code, "timeout_ms": 500 })).await;
+    assert_eq!(
+        ran["structuredContent"]["result"],
+        json!({ "keys": ["ping", "resources", "prompts"], "pong": { "ok": true }, "same": true }),
+        "{ran}"
+    );
+    opener.await.unwrap();
+    // Bound for good, and a program can still put its own value there.
+    let ran = w.now("execute", json!({ "code": "const pong = await late.ping(); late = 5; return [pong, late];" })).await;
+    assert_eq!(ran["structuredContent"]["result"], json!([{ "ok": true }, 5]), "{ran}");
+    w.close().await;
+}
+
+#[tokio::test]
+async fn a_server_that_fails_while_a_program_waits_reads_as_before() {
+    let options = PoolOptions { timeout_ms: Some(1_500), ..Default::default() };
+    let w = waiting(vec![silent(), common::tiny()], options).await;
+    let wait = Duration::from_secs(20);
+    // Not named, so the program starts before the failure is known.
+    let code = r#"return [typeof eval("sil" + "ent"), (await tiny.ping()).ok];"#;
+    let ran = w.call("execute", json!({ "code": code }), wait).await.unwrap();
+    assert_eq!(ran["structuredContent"]["result"], json!(["undefined", true]), "{ran}");
+    // The next run has no such global, as when every server had settled first.
+    let ran = w.call("execute", json!({ "code": r#"return eval("sil" + "ent");"# }), wait).await.unwrap();
+    assert!(ran["structuredContent"]["error"].as_str().unwrap().contains("silent is not defined"), "{ran}");
+    let found = w.call("search", json!({ "query": "ping" }), wait).await.unwrap();
+    assert_eq!(found["structuredContent"]["servers"][0]["error"], "no answer within 1500 ms");
+    assert!(found["structuredContent"]["servers"][0].get("connecting").is_none());
+    w.close().await;
+
+    let options = PoolOptions { timeout_ms: Some(1_500), ..Default::default() };
+    let w = waiting(vec![silent(), common::tiny()], options).await;
+    let ran = w.call("execute", json!({ "code": "return await silent.x();" }), wait).await.unwrap();
+    assert!(ran["structuredContent"]["error"].as_str().unwrap().contains("silent is not defined"), "{ran}");
+    w.close().await;
+}
+
+#[tokio::test]
+async fn an_entry_for_this_server_is_unknown_once_it_answers() {
+    let w = waiting(vec![common::fixture("codemode", "self"), common::tiny()], PoolOptions::default()).await;
+    let ran = w.call("describe", json!({ "target": "codemode" }), Duration::from_secs(20)).await.unwrap();
+    assert_eq!(ran["content"][0]["text"], "Unknown server \"codemode\". Known servers: tiny");
+    w.close().await;
 }
