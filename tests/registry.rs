@@ -388,10 +388,11 @@ fn serve_leaves_a_stored_index_alone_until_the_first_search() {
         .args(["serve", "--registry", "--config", config.to_str().unwrap()])
         .env("CODEMODE_CACHE", "0")
         .env("CODEMODE_CACHE_DIR", dir.path())
-        .env("HTTPS_PROXY", address)
         .env_remove("NO_PROXY")
         .env_remove("no_proxy")
+        // Before HTTPS_PROXY: on Windows both spellings are the same variable.
         .env_remove("https_proxy")
+        .env("HTTPS_PROXY", address)
         .env_remove("MCPTOCODEMODE_DEPTH")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
