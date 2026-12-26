@@ -2,9 +2,12 @@
 
 use crate::BoxFuture;
 use crate::config::{Env, ServerSpec, Transport};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -120,10 +123,46 @@ pub struct SyncResult {
 #[derive(Default)]
 struct IndexState {
     loaded: bool,
-    /// Stored entries with the text search matches against.
-    index: Option<Vec<(Value, String)>>,
-    raw: Vec<(String, Value)>,
+    index: Option<Vec<IndexEntry>>,
     stored_since: Option<String>,
+    /// A sync finished in this process.
+    synced: bool,
+}
+
+/// One stored server: what ranking reads, and the rest as JSON text. Parsed
+/// values for the whole registry take about a gigabyte.
+struct IndexEntry {
+    name: Box<str>,
+    description: Box<str>,
+    repository: Option<Box<str>>,
+    /// The text search matches against.
+    text: Box<str>,
+    json: Box<str>,
+}
+
+impl IndexEntry {
+    fn new(server: &Value, json: &str) -> Self {
+        let name = server.get("name").and_then(Value::as_str).unwrap_or_default();
+        let description = server.get("description").and_then(Value::as_str).unwrap_or_default();
+        IndexEntry {
+            name: name.into(),
+            description: description.into(),
+            repository: server.pointer("/repository/url").and_then(Value::as_str).map(Into::into),
+            text: search_text(name, description).into(),
+            json: json.into(),
+        }
+    }
+}
+
+/// The index file. Its servers stay as text until each one is read.
+#[derive(Deserialize)]
+struct StoredIndex<'a> {
+    format: u64,
+    url: String,
+    #[serde(rename = "syncedAt", default)]
+    synced_at: String,
+    #[serde(borrow)]
+    servers: Vec<&'a RawValue>,
 }
 
 struct Inner {
@@ -137,6 +176,7 @@ struct Inner {
     searches: Mutex<HashMap<String, Vec<RegistryServer>>>,
     /// The sync in flight, shared by everyone who asks for one meanwhile.
     syncing: Mutex<Option<SyncWatch>>,
+    refreshed: tokio::sync::OnceCell<()>,
 }
 
 type SyncWatch = tokio::sync::watch::Receiver<Option<Result<SyncResult, RegistryError>>>;
@@ -190,6 +230,7 @@ impl RegistryClient {
                 state: tokio::sync::Mutex::new(IndexState::default()),
                 searches: Mutex::new(HashMap::new()),
                 syncing: Mutex::new(None),
+                refreshed: tokio::sync::OnceCell::new(),
             }),
         }
     }
@@ -277,16 +318,15 @@ impl RegistryClient {
         };
         self.load().await;
         let started_at = crate::cache::iso_now();
-        let (full, stored, initial_raw) = {
+        let (full, stored) = {
             let state = self.inner.state.lock().await;
-            let full = state.index.is_none() || state.stored_since.is_none();
-            (full, state.stored_since.clone(), if full { Vec::new() } else { state.raw.clone() })
+            (state.index.is_none() || state.stored_since.is_none(), state.stored_since.clone())
         };
-        let mut slots: Vec<Option<(String, Value)>> = initial_raw.into_iter().map(Some).collect();
-        let mut index_by_name: HashMap<String, usize> =
-            slots.iter().enumerate().filter_map(|(i, slot)| slot.as_ref().map(|(n, _)| (n.clone(), i))).collect();
+        // In the order the registry sent them. `None` removes the server.
+        let mut changes: Vec<(String, Option<IndexEntry>)> = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen = 0;
+        let mut pages = 0;
         loop {
             let mut params = vec![("version", "latest".to_string()), ("limit", "100".to_string())];
             if !full && let Some(stored) = &stored {
@@ -305,22 +345,13 @@ impl RegistryClient {
                     .pointer("/_meta/io.modelcontextprotocol.registry~1official/status")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
-                if status.is_some_and(|s| s != "active") {
-                    if let Some(at) = index_by_name.remove(name) {
-                        slots[at] = None;
-                    }
-                } else {
+                let entry = status.is_none_or(|s| s == "active").then(|| {
                     let compacted = compact(server);
-                    match index_by_name.get(name).copied() {
-                        Some(at) => slots[at] = Some((name.to_string(), compacted)),
-                        None => {
-                            let at = slots.len();
-                            slots.push(Some((name.to_string(), compacted)));
-                            index_by_name.insert(name.to_string(), at);
-                        }
-                    }
-                }
+                    IndexEntry::new(&compacted, &compacted.to_string())
+                });
+                changes.push((name.to_string(), entry));
             }
+            pages += 1;
             seen += servers.len();
             if let Some(progress) = on_progress {
                 progress(seen);
@@ -330,26 +361,46 @@ impl RegistryClient {
                 break;
             }
         }
-        let raw: Vec<(String, Value)> = slots.into_iter().flatten().collect();
-        let count = raw.len();
-        let file = json!({
-            "format": INDEX_FORMAT,
-            "url": self.inner.url,
-            "syncedAt": started_at,
-            "servers": raw.iter().map(|(_, s)| s.clone()).collect::<Vec<_>>(),
-        });
-        {
-            let mut state = self.inner.state.lock().await;
-            set_index(&mut state, raw, started_at);
-        }
-        if let Some(dir) = index_file.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| RegistryError { message: e.to_string(), status: None })?;
-        }
-        let temp = PathBuf::from(format!("{}.{}.tmp", index_file.display(), std::process::id()));
-        std::fs::write(&temp, file.to_string())
-            .and_then(|_| std::fs::rename(&temp, &index_file))
-            .map_err(|e| RegistryError { message: e.to_string(), status: None })?;
+        let mut state = self.inner.state.lock().await;
+        let current = if full { Vec::new() } else { state.index.take().unwrap_or_default() };
+        let (index, changed) = apply(current, changes);
+        let count = index.len();
+        // Nothing new to store. After several pages the date is worth saving, so the next sync does not repeat them.
+        let written = if full || changed || pages > 1 { write_index(&index_file, &self.inner.url, &started_at, &index) } else { Ok(()) };
+        *state = IndexState { loaded: true, index: Some(index), stored_since: Some(started_at), synced: true };
+        written.map_err(|e| RegistryError { message: e.to_string(), status: None })?;
         Ok(SyncResult { servers: count, full })
+    }
+
+    /// Whether the index file looks like one `sync` wrote for this registry,
+    /// from its first and last bytes. Reading it whole is left to the first search.
+    pub fn has_index_file(&self) -> bool {
+        self.inner.index_file.as_deref().is_some_and(|file| looks_complete(file, &self.inner.url).unwrap_or(false))
+    }
+
+    /// Before the first search, fetch what changed since the index was stored,
+    /// waiting for it at most `wait`. Later calls do nothing. Without an index
+    /// it does nothing either: search builds one.
+    pub async fn refresh_once(&self, wait: Duration) {
+        self.load().await;
+        {
+            let state = self.inner.state.lock().await;
+            if state.index.is_none() || state.synced {
+                return;
+            }
+        }
+        self.inner
+            .refreshed
+            .get_or_init(|| async {
+                let me = self.clone();
+                let sync = tokio::spawn(async move {
+                    if let Err(error) = me.sync(None).await {
+                        eprintln!("mcptocodemode: registry sync failed: {error}");
+                    }
+                });
+                let _ = tokio::time::timeout(wait, sync).await;
+            })
+            .await;
     }
 
     /// True once a local index is loaded or built.
@@ -367,28 +418,16 @@ impl RegistryClient {
         let Some(file) = &self.inner.index_file else { return };
         // No index yet, or an unreadable one. The next sync rebuilds it.
         let Ok(text) = std::fs::read_to_string(file) else { return };
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else { return };
-        if parsed.get("format").and_then(Value::as_u64) != Some(INDEX_FORMAT)
-            || parsed.get("url").and_then(Value::as_str) != Some(self.inner.url.as_str())
-        {
+        let Ok(stored) = serde_json::from_str::<StoredIndex>(&text) else { return };
+        if stored.format != INDEX_FORMAT || stored.url != self.inner.url {
             return;
         }
-        let Some(servers) = parsed.get("servers").and_then(Value::as_array) else { return };
-        let mut raw: Vec<(String, Value)> = Vec::with_capacity(servers.len());
-        let mut index_by_name: HashMap<String, usize> = HashMap::with_capacity(servers.len());
-        for server in servers {
-            let name = server.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-            match index_by_name.get(&name).copied() {
-                Some(at) => raw[at].1 = server.clone(),
-                None => {
-                    let at = raw.len();
-                    index_by_name.insert(name.clone(), at);
-                    raw.push((name, server.clone()));
-                }
-            }
-        }
-        let synced = parsed.get("syncedAt").and_then(Value::as_str).unwrap_or_default().to_string();
-        set_index(&mut state, raw, synced);
+        let entries = stored.servers.iter().filter_map(|raw| {
+            let entry = IndexEntry::new(&serde_json::from_str(raw.get()).ok()?, raw.get());
+            Some((entry.name.to_string(), Some(entry)))
+        });
+        state.index = Some(apply(Vec::new(), entries).0);
+        state.stored_since = Some(stored.synced_at);
     }
 
     /// One server by its registry name, latest version.
@@ -417,39 +456,87 @@ impl RegistryClient {
     }
 }
 
-fn set_index(state: &mut IndexState, raw: Vec<(String, Value)>, synced_at: String) {
-    state.index = Some(
-        raw.iter()
-            .map(|(_, server)| {
-                let name = server.get("name").and_then(Value::as_str).unwrap_or_default();
-                let description = server.get("description").and_then(Value::as_str).unwrap_or_default();
-                (server.clone(), search_text(name, description))
-            })
-            .collect(),
-    );
-    state.raw = raw;
-    state.stored_since = Some(synced_at);
+/// Apply changes by name, keeping each server's place, and say whether anything differs.
+fn apply(current: Vec<IndexEntry>, changes: impl IntoIterator<Item = (String, Option<IndexEntry>)>) -> (Vec<IndexEntry>, bool) {
+    let mut at_name: HashMap<String, usize> = current.iter().enumerate().map(|(at, entry)| (entry.name.to_string(), at)).collect();
+    let mut slots: Vec<Option<IndexEntry>> = current.into_iter().map(Some).collect();
+    let mut changed = false;
+    for (name, entry) in changes {
+        match entry {
+            None => {
+                if let Some(at) = at_name.remove(&name) {
+                    slots[at] = None;
+                    changed = true;
+                }
+            }
+            Some(entry) => match at_name.get(&name) {
+                Some(&at) => {
+                    changed |= slots[at].as_ref().is_none_or(|old| old.json != entry.json);
+                    slots[at] = Some(entry);
+                }
+                None => {
+                    at_name.insert(name, slots.len());
+                    slots.push(Some(entry));
+                    changed = true;
+                }
+            },
+        }
+    }
+    (slots.into_iter().flatten().collect(), changed)
 }
 
-fn search_index(index: &[(Value, String)], query: &str, limit: usize) -> Vec<RegistryServer> {
+/// How the index file starts, up to the date of its sync.
+fn index_header(url: &str) -> String {
+    format!("{{\"format\":{INDEX_FORMAT},\"url\":{},\"syncedAt\":", Value::from(url))
+}
+
+fn looks_complete(file: &Path, url: &str) -> std::io::Result<bool> {
+    use std::io::{Seek, SeekFrom};
+    let header = index_header(url);
+    let mut start = vec![0; header.len()];
+    let mut end = [0; 2];
+    let mut file = std::fs::File::open(file)?;
+    file.read_exact(&mut start)?;
+    file.seek(SeekFrom::End(-2))?;
+    file.read_exact(&mut end)?;
+    Ok(start == header.as_bytes() && &end == b"]}")
+}
+
+/// Write the whole index beside its file, then swap it in, so a reader never sees half of one.
+fn write_index(file: &Path, url: &str, synced_at: &str, index: &[IndexEntry]) -> std::io::Result<()> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = PathBuf::from(format!("{}.{}.tmp", file.display(), std::process::id()));
+    let mut out = BufWriter::new(std::fs::File::create(&temp)?);
+    write!(out, "{}{},\"servers\":[", index_header(url), Value::from(synced_at))?;
+    for (at, entry) in index.iter().enumerate() {
+        if at > 0 {
+            out.write_all(b",")?;
+        }
+        out.write_all(entry.json.as_bytes())?;
+    }
+    out.write_all(b"]}")?;
+    // Closes the file too: Windows does not rename an open one.
+    out.into_inner().map_err(|e| e.into_error())?;
+    std::fs::rename(&temp, file)
+}
+
+fn search_index(index: &[IndexEntry], query: &str, limit: usize) -> Vec<RegistryServer> {
     let words = query_words(query);
     if words.is_empty() {
         return vec![];
     }
-    let mut scored: Vec<(&Value, i64)> = index
+    let mut scored: Vec<(&IndexEntry, i64)> = index
         .iter()
-        .filter(|(_, text)| words.iter().any(|w| text.contains(w.as_str())))
-        .map(|(server, _)| {
-            let name = server.get("name").and_then(Value::as_str).unwrap_or_default();
-            let description = server.get("description").and_then(Value::as_str).unwrap_or_default();
-            let repository = server.pointer("/repository/url").and_then(Value::as_str);
-            (server, score_of(name, description, repository, &words))
-        })
+        .filter(|entry| words.iter().any(|w| entry.text.contains(w.as_str())))
+        .map(|entry| (entry, score_of(&entry.name, &entry.description, entry.repository.as_deref(), &words)))
         .collect();
     scored.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
     let mut out = Vec::new();
-    for (server, _) in scored {
-        if let Some(server) = normalize(&json!({ "server": server }))
+    for (entry, _) in scored {
+        if let Ok(server) = serde_json::from_str::<Value>(&entry.json)
+            && let Some(server) = normalize(&json!({ "server": server }))
             && !server.install.is_empty()
         {
             out.push(server);

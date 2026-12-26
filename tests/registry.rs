@@ -222,3 +222,201 @@ async fn follows_runtime_arguments_fixed_flags_optional_tokens_and_full_docker_c
     assert_eq!(old.display, "docker run -i --rm -e OLD_TOKEN ghcr.io/old/server:0.16.0");
     assert_eq!(old.needs.iter().map(|n| n.name.clone()).collect::<Vec<_>>(), ["OLD_TOKEN"]);
 }
+
+fn entry(name: &str, description: &str, status: &str) -> Value {
+    json!({
+        "server": { "name": name, "description": description, "version": "1.0.0", "packages": [{ "registryType": "npm", "identifier": name }] },
+        "_meta": { "io.modelcontextprotocol.registry/official": { "status": status } },
+    })
+}
+
+/// A registry with an index file. Each sync gets the current `pages`; `None` is a network failure.
+struct Indexed {
+    options: RegistryOptions,
+    pages: Arc<Mutex<Option<Vec<Vec<Value>>>>>,
+    seen: Seen,
+    file: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn indexed(first: Vec<Value>) -> Indexed {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("registry-index.json");
+    let pages = Arc::new(Mutex::new(Some(vec![first])));
+    let seen: Seen = Arc::default();
+    let (current, record) = (pages.clone(), seen.clone());
+    let fetch: Fetch = Arc::new(move |url: String| {
+        record.lock().unwrap().push(url.clone());
+        let parsed = url::Url::parse(&url).unwrap();
+        let at: usize = parsed.query_pairs().find(|(k, _)| k == "cursor").map_or(0, |(_, v)| v.parse().unwrap());
+        let answer = current.lock().unwrap().as_ref().map(|pages| {
+            let metadata = if at + 1 < pages.len() { json!({ "nextCursor": (at + 1).to_string() }) } else { json!({}) };
+            json!({ "servers": pages[at], "metadata": metadata }).to_string()
+        });
+        Box::pin(async move { answer.map(|body| (200, body)).ok_or_else(|| "fetch failed".to_string()) })
+    });
+    let options = RegistryOptions {
+        url: Some("https://registry.test".into()),
+        fetch: Some(fetch),
+        index_file: Some(file.clone()),
+        ..Default::default()
+    };
+    Indexed { options, pages, seen, file, _dir: dir }
+}
+
+#[tokio::test]
+async fn a_sync_rewrites_the_index_only_when_something_changed() {
+    let notes = entry("io.github.acme/notes", "Notes.", "active");
+    let setup = indexed(vec![notes.clone(), entry("io.github.acme/mail", "Mail.", "active")]);
+    RegistryClient::new(setup.options.clone()).sync(None).await.unwrap();
+    let stored = std::fs::read_to_string(&setup.file).unwrap();
+    // The stored date has milliseconds, so a rewrite would differ.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    for same in [vec![], vec![notes.clone()], vec![entry("io.github.acme/unknown", "", "deleted")]] {
+        *setup.pages.lock().unwrap() = Some(vec![same]);
+        let result = RegistryClient::new(setup.options.clone()).sync(None).await.unwrap();
+        assert_eq!(result, SyncResult { servers: 2, full: false });
+        assert_eq!(std::fs::read_to_string(&setup.file).unwrap(), stored);
+    }
+
+    // Several unchanged pages move the date forward, so they are not fetched again.
+    *setup.pages.lock().unwrap() = Some(vec![vec![notes], vec![]]);
+    RegistryClient::new(setup.options.clone()).sync(None).await.unwrap();
+    let moved = std::fs::read_to_string(&setup.file).unwrap();
+    assert_ne!(moved, stored);
+
+    *setup.pages.lock().unwrap() = Some(vec![vec![entry("io.github.acme/notes", "Better notes.", "active")]]);
+    RegistryClient::new(setup.options.clone()).sync(None).await.unwrap();
+    let changed: Value = serde_json::from_str(&std::fs::read_to_string(&setup.file).unwrap()).unwrap();
+    assert_eq!(changed["servers"][0]["description"], "Better notes.");
+    assert_eq!(changed["servers"][1]["name"], "io.github.acme/mail");
+}
+
+#[tokio::test]
+async fn the_first_search_refreshes_a_stored_index_once() {
+    let wait = std::time::Duration::from_secs(5);
+    let setup = indexed(vec![entry("io.github.acme/notes", "Notes.", "active")]);
+    let first = RegistryClient::new(setup.options.clone());
+    // Without an index there is nothing to refresh, and after a sync there is no need to.
+    first.refresh_once(wait).await;
+    first.sync(None).await.unwrap();
+    first.refresh_once(wait).await;
+    assert_eq!(setup.seen.lock().unwrap().len(), 1);
+
+    *setup.pages.lock().unwrap() = Some(vec![vec![entry("io.github.acme/new", "New.", "active")]]);
+    let session = RegistryClient::new(setup.options.clone());
+    tokio::join!(session.refresh_once(wait), session.refresh_once(wait));
+    session.refresh_once(wait).await;
+    assert_eq!(names(&session.search("acme", 5).await.unwrap()), ["io.github.acme/notes", "io.github.acme/new"]);
+    assert_eq!(setup.seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_failing_or_silent_registry_leaves_the_stored_index_searchable() {
+    let setup = indexed(vec![entry("io.github.acme/notes", "Notes.", "active")]);
+    RegistryClient::new(setup.options.clone()).sync(None).await.unwrap();
+
+    *setup.pages.lock().unwrap() = None;
+    let offline = RegistryClient::new(setup.options.clone());
+    for _ in 0..3 {
+        offline.refresh_once(std::time::Duration::from_secs(5)).await;
+        assert_eq!(names(&offline.search("notes", 5).await.unwrap()), ["io.github.acme/notes"]);
+    }
+    assert_eq!(setup.seen.lock().unwrap().len(), 2);
+
+    let silent: Fetch = Arc::new(|_| Box::pin(std::future::pending()));
+    let hung = RegistryClient::new(RegistryOptions { fetch: Some(silent), ..setup.options.clone() });
+    hung.refresh_once(std::time::Duration::from_millis(20)).await;
+    assert_eq!(names(&hung.search("notes", 5).await.unwrap()), ["io.github.acme/notes"]);
+}
+
+#[tokio::test]
+async fn a_missing_cut_or_foreign_index_file_is_rebuilt() {
+    let setup = indexed(vec![entry("io.github.acme/notes", "Notes.", "active")]);
+    let client = || RegistryClient::new(setup.options.clone());
+    assert!(!client().has_index_file());
+    client().sync(None).await.unwrap();
+    assert!(client().has_index_file());
+    let good = std::fs::read_to_string(&setup.file).unwrap();
+
+    for bad in [
+        String::new(),
+        "{".into(),
+        good[..good.len() / 2].to_string(),
+        good.replace("registry.test", "registry.other"),
+        good.replace("\"format\":1", "\"format\":2"),
+    ] {
+        std::fs::write(&setup.file, &bad).unwrap();
+        assert!(!client().has_index_file(), "{bad}");
+        assert!(!client().has_index().await, "{bad}");
+    }
+    // Damage in the middle passes the quick look, and reading the file still catches it.
+    std::fs::write(&setup.file, good.replace("\"servers\":[", "\"servers\":[,")).unwrap();
+    assert!(client().has_index_file());
+    assert!(!client().has_index().await);
+    assert_eq!(client().sync(None).await.unwrap(), SyncResult { servers: 1, full: true });
+    assert!(client().has_index().await);
+}
+
+/// `serve --registry` with a stored index asks the registry for nothing until a search needs it.
+/// The proxy stands in for the network and counts connections.
+#[test]
+fn serve_leaves_a_stored_index_alone_until_the_first_search() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("notes.json");
+    let bin = env!("CARGO_BIN_EXE_mcptocodemode");
+    std::fs::write(&config, json!({ "mcpServers": { "notes": { "command": bin, "args": ["demo-upstream"] } } }).to_string()).unwrap();
+    let server = json!({ "name": "io.github.acme/notes", "description": "Notes.", "version": "1.0.0", "packages": [{ "registryType": "npm", "identifier": "notes" }] });
+    let index = json!({ "format": 1, "url": mcptocodemode::registry::DEFAULT_REGISTRY_URL, "syncedAt": "2026-12-01T00:00:00.000Z", "servers": [server] });
+    std::fs::write(dir.path().join("registry-index.json"), index.to_string()).unwrap();
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let (connected, connections) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in proxy.incoming() {
+            drop(stream);
+            let _ = connected.send(());
+        }
+    });
+
+    let mut child = Command::new(bin)
+        .args(["serve", "--registry", "--config", config.to_str().unwrap()])
+        .env("CODEMODE_CACHE", "0")
+        .env("CODEMODE_CACHE_DIR", dir.path())
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        // Before HTTPS_PROXY: on Windows both spellings are the same variable.
+        .env_remove("https_proxy")
+        .env("HTTPS_PROXY", address)
+        .env_remove("MCPTOCODEMODE_DEPTH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |request: Value| {
+        writeln!(stdin, "{request}").unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        line
+    };
+    ask(
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } } }),
+    );
+    assert!(connections.recv_timeout(Duration::from_millis(500)).is_err(), "contacted the registry before any search");
+
+    let found = ask(
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "search", "arguments": { "query": "notes" } } }),
+    );
+    assert!(found.contains("io.github.acme/notes"), "{found}");
+    assert!(connections.recv_timeout(Duration::from_secs(5)).is_ok());
+    drop(stdin);
+    let _ = child.wait();
+}
