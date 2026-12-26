@@ -52,7 +52,7 @@ The result is JSON:
 }
 ```
 
-Hits do not include JSON Schemas. The first three hits of a non-empty query carry `signature`, the TypeScript call signature `describe` would return without its doc comment, when it is at most 1,200 characters. A model can often go from `search` to `execute` without a `describe` in between. An empty query returns no signatures. `servers` is the full list of configured namespaces, including a server that failed to connect. A failed server has `toolCount: 0` and an `error` string. That string must not contain credentials.
+Hits do not include JSON Schemas. The first three hits of a non-empty query carry `signature`, the TypeScript call signature `describe` would return without its doc comment, when it is at most 1,200 characters. A model can often go from `search` to `execute` without a `describe` in between. An empty query returns no signatures. `servers` is the full list of configured namespaces, including a server that failed to connect. A failed server has `toolCount: 0` and an `error` string. That string must not contain credentials. A server that is still connecting has `toolCount: 0` and `connecting: true`: its tools are not known yet.
 
 `toolCount` counts upstream tools. It does not count the protocol methods below. An empty query still returns `servers`, plus a sample of tools. The sample omits protocol methods. A query that names resources or prompts can return those methods.
 
@@ -236,6 +236,8 @@ The host reads servers from the caller's config. It accepts `{ servers: [...] }`
 A remote server may require an OAuth sign-in. This implementation signs in outside the session, with `mcptocodemode login`, and keeps the client registration and tokens in a file only the user can read. During a session it uses those tokens and refreshes them. It does not register a client or start a sign-in itself. A server that needs one fails to connect with a message that names the command.
 
 Connecting is per server. One failed handshake does not drop the others. The failure is visible from `search` and from `describe`. A host may give up on a server that does not answer in time. That counts as a failed handshake.
+
+A request waits only for the servers it uses. `search` with a `server`, and `describe`, wait for that server. `search` without one waits for every server, so its hits are complete. `execute` waits for the servers its code names, and for all of them when the code contains `codemode.search` or `globalThis`. A program that reaches a server in another way waits at that point, and the wait does not count against its time limit.
 
 A host may keep each server's tool list from an earlier connect and serve the catalog from it. Such a server can be searched, described, and bound in the sandbox before it connects. It connects in the background or on its first call. When it connects, its live tool list replaces the kept one for later runs, and a call to a tool it no longer has fails with the server's own answer. A server that fails on that connect is reported like a failed handshake. A kept list is keyed by everything in the server's config, credentials included, and the credentials themselves are not stored.
 

@@ -54,7 +54,7 @@ async fn exposes_only_search_describe_and_execute() {
         },
         CodeModeOptions::default(),
     ));
-    let client = connect(CodeModeServer::new(mode.clone(), None, CodeModeServerOptions::default()), json!({}), None).await;
+    let client = connect(CodeModeServer::new(mode.clone(), CodeModeServerOptions::default()), json!({}), None).await;
 
     let listed = tools(&client).await;
     let mut names: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -76,7 +76,7 @@ async fn exposes_only_search_describe_and_execute() {
     assert!(json!(definitions).to_string().len() < 4_000);
 
     // With a read-only policy, execute is announced as read-only so clients can approve it.
-    let read_only = CodeModeServer::new(mode.clone(), None, CodeModeServerOptions { read_only: true, registry: false });
+    let read_only = CodeModeServer::new(mode.clone(), CodeModeServerOptions { read_only: true, registry: false });
     let ro_client = connect(read_only, json!({}), None).await;
     let ro_listed = tools(&ro_client).await;
     let ro_execute = ro_listed.iter().find(|t| t["name"] == "execute").unwrap();
@@ -143,7 +143,7 @@ async fn lists_available_servers_in_search_and_confirms_an_install_through_elici
         Box::pin(async move { Ok(json!({ "action": "accept", "content": { "install": install } })) })
     });
     let slot: Arc<OnceLock<Arc<Session>>> = Arc::default();
-    let server = CodeModeServer::new(mode.clone(), None, registry.clone()).with_session_slot(slot.clone());
+    let server = CodeModeServer::new(mode.clone(), registry.clone()).with_session_slot(slot.clone());
     let client = connect(server, json!({ "elicitation": {} }), Some(handler)).await;
 
     let found: Value = serde_json::from_str(&text(&call(&client, "search", json!({ "query": "notes" })).await)).unwrap();
@@ -162,7 +162,7 @@ async fn lists_available_servers_in_search_and_confirms_an_install_through_elici
 
     // A client that cannot ask gets the terminal command instead.
     let silent_slot: Arc<OnceLock<Arc<Session>>> = Arc::default();
-    let silent = CodeModeServer::new(mode.clone(), None, registry).with_session_slot(silent_slot.clone());
+    let silent = CodeModeServer::new(mode.clone(), registry).with_session_slot(silent_slot.clone());
     let plain = connect(silent, json!({}), None).await;
     let _ = tools(&plain).await;
     let error = confirm_install(silent_slot.get().unwrap(), &request).await.unwrap_err();

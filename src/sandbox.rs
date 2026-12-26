@@ -3,10 +3,10 @@
 //! answers on the session's channel and the thread resolves the guest promise.
 
 use crate::BoxFuture;
-use crate::describe::describe_target;
+use crate::describe::{describe_target, target_server};
 use crate::jsstr;
 use crate::search::{SearchOptions, search_catalog};
-use crate::types::{CallTrace, Calls, ExecuteResult, Limits, SharedCatalog, ToolCall, ToolKind};
+use crate::types::{CallTrace, Calls, ExecuteResult, Limits, ServerNamespace, SharedCatalog, ToolCall, ToolKind};
 use rquickjs::context::EvalOptions;
 use rquickjs::{CatchResultExt, Context, Ctx, Function, Object, Persistent, Promise, Runtime, Value as JsValue};
 use serde_json::{Map, Value};
@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::watch;
 
 pub const OVERLAP_ERROR: &str = "Another execute is still running.";
 const CLEARED: &str = "The session was cleared.";
@@ -27,12 +28,16 @@ pub type Dispatcher = Arc<dyn Fn(ToolCall) -> BoxFuture<'static, Result<Value, S
 pub type Discover = Arc<dyn Fn(String) -> BoxFuture<'static, Option<Map<String, Value>>> + Send + Sync>;
 /// Installs a registry server after a person confirms. Backs `codemode.install`.
 pub type Installer = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Value, String>> + Send + Sync>;
+/// Settles when the named server has connected or failed, or every server when there is no name.
+pub type WaitFor = Arc<dyn Fn(Option<String>) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct SessionOptions {
     pub limits: Limits,
     pub discover: Option<Discover>,
     pub install: Option<Installer>,
+    /// Set when servers may still be connecting. A program waits for each one it uses.
+    pub wait_for: Option<WaitFor>,
     /// Called whenever the isolate is thrown away: reset, a poisoned run, or close.
     pub on_clear: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -184,6 +189,8 @@ enum Msg {
 
 struct Worker {
     tx: mpsc::Sender<Msg>,
+    /// Dropped to end a wait the thread is blocked on.
+    stop: watch::Sender<()>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -249,15 +256,16 @@ impl SandboxSession {
 
     fn spawn(&self) -> Worker {
         let (tx, rx) = mpsc::channel();
+        let (stop, stopped) = watch::channel(());
         let host = self.host.clone();
         let handle = tokio::runtime::Handle::current();
         let back = tx.clone();
         let thread = std::thread::Builder::new()
             .name("mcptocodemode-sandbox".into())
             .stack_size(8 * 1024 * 1024)
-            .spawn(move || worker_main(host, rx, back, handle))
+            .spawn(move || worker_main(Waiter { host, handle, stopped }, rx, back))
             .expect("sandbox thread");
-        Worker { tx, thread: Some(thread) }
+        Worker { tx, stop, thread: Some(thread) }
     }
 
     /// Throw the isolate away. The next execute starts with an empty `state`.
@@ -266,6 +274,7 @@ impl SandboxSession {
         match worker {
             Some(mut worker) => {
                 let _ = worker.tx.send(Msg::Shutdown);
+                drop(worker.stop);
                 if let Some(thread) = worker.thread.take() {
                     // The thread only finishes the step it is on.
                     let _ = thread.join();
@@ -296,6 +305,41 @@ pub async fn run_in_sandbox(catalog: SharedCatalog, code: &str, dispatch: Dispat
     result
 }
 
+/// Waits on the sandbox thread for servers that are still connecting.
+#[derive(Clone)]
+struct Waiter {
+    host: Arc<Host>,
+    handle: tokio::runtime::Handle,
+    stopped: watch::Receiver<()>,
+}
+
+impl Waiter {
+    /// Block the guest until the server, or every server, has connected or
+    /// failed. No guest code runs meanwhile, and the wait does not spend the
+    /// run's time budget. Closing the session ends it.
+    fn wait(&self, server: Option<&str>, run: &RunShared) {
+        let Some(wait_for) = &self.host.options.wait_for else { return };
+        let ready = wait_for(server.map(str::to_string));
+        let mut stopped = self.stopped.clone();
+        let started = now_ms();
+        self.handle.block_on(async {
+            tokio::select! {
+                _ = ready => {}
+                _ = stopped.changed() => {}
+            }
+        });
+        run.deadline.fetch_add(now_ms().saturating_sub(started), Ordering::SeqCst);
+    }
+}
+
+/// Method and tool name of each tool a server global gets.
+fn method_pairs(server: &ServerNamespace) -> Vec<(String, String)> {
+    server.tools.iter().filter(|t| t.kind != ToolKind::Protocol).map(|t| (t.method.clone(), t.name.clone())).collect()
+}
+
+/// Server idents a session bound, with the method names under each.
+type Bound = Rc<RefCell<HashMap<String, HashSet<String>>>>;
+
 /// Pending guest promises, the current run, and its logs. Shared with the native functions.
 #[derive(Default)]
 struct GuestState {
@@ -308,8 +352,7 @@ struct GuestState {
 struct Vm {
     state: Rc<RefCell<GuestState>>,
     helpers: Option<Persistent<Object<'static>>>,
-    /// Server idents this session bound, with the method names under each.
-    bound: HashMap<String, HashSet<String>>,
+    bound: Bound,
     context: Context,
     runtime: Runtime,
 }
@@ -324,7 +367,7 @@ impl Drop for Vm {
     }
 }
 
-const PRELUDE: &str = r#"(function (host, hostLog) {
+const PRELUDE: &str = r#"(function (host, hostLog, waitServer) {
   const P = Promise, E = Error, G = globalThis;
   const stringify = JSON.stringify, parse = JSON.parse, isArray = Array.isArray, define = Object.defineProperty;
   const isRecord = (v) => typeof v === "object" && v !== null && !isArray(v);
@@ -388,26 +431,51 @@ const PRELUDE: &str = r#"(function (host, hostLog) {
     }
     return out;
   };
+  const bindServer = (ident, fresh, tools, groups) => {
+    try {
+      let ns;
+      if (fresh) {
+        if (typeof G[ident] !== "undefined") return false;
+        ns = {};
+        G[ident] = ns;
+      } else {
+        ns = G[ident];
+        if (typeof ns !== "object" || ns === null) return false;
+      }
+      for (const [name, tool] of tools) ns[name] = method(ident, name, tool, name);
+      if (groups) {
+        ns.resources = group(ident, "resources", ["list", "read", "templates"]);
+        ns.prompts = group(ident, "prompts", ["list", "get"]);
+      }
+      return true;
+    } catch (error) {
+      return false;
+    }
+  };
+  const ownProperty = Object.getOwnPropertyDescriptor;
+  const connecting = { __proto__: null };
+  const unbindConnecting = (ident) => {
+    const own = ownProperty(G, ident);
+    if (own && own.get === connecting[ident]) delete G[ident];
+    delete connecting[ident];
+  };
   return {
-    bindServer(ident, fresh, tools, groups) {
-      try {
-        let ns;
-        if (fresh) {
-          if (typeof G[ident] !== "undefined") return false;
-          ns = {};
-          G[ident] = ns;
-        } else {
-          ns = G[ident];
-          if (typeof ns !== "object" || ns === null) return false;
-        }
-        for (const [name, tool] of tools) ns[name] = method(ident, name, tool, name);
-        if (groups) {
-          ns.resources = group(ident, "resources", ["list", "read", "templates"]);
-          ns.prompts = group(ident, "prompts", ["list", "get"]);
-        }
-        return true;
-      } catch (error) {
-        return false;
+    bindServer,
+    // The global of a server that is still connecting waits for it on first
+    // use, then is what bindServer makes, or undefined if the server failed.
+    bindConnecting(idents) {
+      for (const ident in connecting) unbindConnecting(ident);
+      for (const ident of idents) {
+        if (typeof G[ident] !== "undefined") continue;
+        const get = () => {
+          unbindConnecting(ident);
+          const tools = waitServer(ident);
+          if (tools) bindServer(ident, true, parse(tools), true);
+          return G[ident];
+        };
+        const set = (value) => { unbindConnecting(ident); G[ident] = value; };
+        connecting[ident] = get;
+        define(G, ident, { get, set, enumerable: true, configurable: true });
       }
     },
     settle: (v) => P.resolve(v),
@@ -452,15 +520,15 @@ fn js_error<'js>(ctx: &Ctx<'js>, error: rquickjs::Error) -> JsValue<'js> {
 
 struct Thread {
     host: Arc<Host>,
+    waiter: Waiter,
     rx: mpsc::Receiver<Msg>,
     tx: mpsc::Sender<Msg>,
-    handle: tokio::runtime::Handle,
     vm: Option<Vm>,
     closing: bool,
 }
 
-fn worker_main(host: Arc<Host>, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, handle: tokio::runtime::Handle) {
-    let mut thread = Thread { host, rx, tx, handle, vm: None, closing: false };
+fn worker_main(waiter: Waiter, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>) {
+    let mut thread = Thread { host: waiter.host.clone(), waiter, rx, tx, vm: None, closing: false };
     while !thread.closing {
         let Ok(msg) = thread.rx.recv() else { break };
         match msg {
@@ -551,6 +619,7 @@ impl Thread {
         runtime.set_max_stack_size(1024 * 1024);
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         let state: Rc<RefCell<GuestState>> = Rc::default();
+        let bound = Bound::default();
         let helpers = context.with(|ctx| -> Result<Persistent<Object<'static>>, String> {
             let prelude: Function = ctx.eval_with_options(PRELUDE, eval_options()).map_err(|e| e.to_string())?;
             let host = self.host_function(&ctx, state.clone()).map_err(|e| e.to_string())?;
@@ -562,10 +631,29 @@ impl Thread {
                 }
             })
             .map_err(|e| e.to_string())?;
-            let helpers: Object = prelude.call((host, host_log)).catch(&ctx).map_err(|e| e.to_string())?;
+            let wait_server = self.wait_function(&ctx, state.clone(), bound.clone()).map_err(|e| e.to_string())?;
+            let helpers: Object = prelude.call((host, host_log, wait_server)).catch(&ctx).map_err(|e| e.to_string())?;
             Ok(Persistent::save(&ctx, helpers))
         })?;
-        Ok(Vm { state, helpers: Some(helpers), bound: HashMap::new(), context, runtime })
+        Ok(Vm { state, helpers: Some(helpers), bound, context, runtime })
+    }
+
+    /// `waitServer(ident)`: block until the server has connected, and return
+    /// its method pairs as JSON. Empty when it failed.
+    fn wait_function<'js>(&self, ctx: &Ctx<'js>, state: Rc<RefCell<GuestState>>, bound: Bound) -> rquickjs::Result<Function<'js>> {
+        let waiter = self.waiter.clone();
+        Function::new(ctx.clone(), move |ident: String| -> String {
+            let Some(run) = state.borrow().run.clone() else { return String::new() };
+            waiter.wait(Some(&ident), &run);
+            let catalog = waiter.host.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let Some(server) = catalog.servers.iter().find(|s| s.ident == ident && s.error.is_none() && !s.connecting()) else {
+                return String::new();
+            };
+            let pairs = method_pairs(server);
+            let methods = pairs.iter().map(|(method, _)| method.clone()).chain(["resources".into(), "prompts".into()]).collect();
+            bound.borrow_mut().insert(ident, methods);
+            serde_json::json!(pairs).to_string()
+        })
     }
 
     /// `host(kind, payload, resolve, reject)`: start one host request. Returns
@@ -573,7 +661,7 @@ impl Thread {
     fn host_function<'js>(&self, ctx: &Ctx<'js>, state: Rc<RefCell<GuestState>>) -> rquickjs::Result<Function<'js>> {
         let host = self.host.clone();
         let tx = self.tx.clone();
-        let handle = self.handle.clone();
+        let waiter = self.waiter.clone();
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, kind: String, payload: String, resolve: Function<'js>, reject: Function<'js>| -> String {
@@ -586,9 +674,14 @@ impl Thread {
                 guest.pending.insert(id, (Persistent::save(&ctx, resolve), Persistent::save(&ctx, reject)));
                 drop(guest);
                 let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+                match kind.as_str() {
+                    "search" => waiter.wait(payload["options"]["server"].as_str().filter(|name| !name.is_empty()), &run),
+                    "describe" => waiter.wait(payload["target"].as_str().map(target_server), &run),
+                    _ => {}
+                }
                 let host = host.clone();
                 let tx = tx.clone();
-                handle.spawn(async move {
+                waiter.handle.spawn(async move {
                     let result = host.serve(&kind, payload, &run).await;
                     let result = result.map(|value| value.to_string());
                     let _ = tx.send(Msg::Complete { run: run.id, id, result, rebind: kind == "install" });
@@ -600,33 +693,33 @@ impl Thread {
 
     /// Bind every connected server and method the isolate does not have yet. A
     /// server that connected after the last run appears now. A global the guest
-    /// already defined under that name is left alone.
+    /// already defined under that name is left alone. A server that is still
+    /// connecting gets a global that waits for it.
     fn ensure_bindings(&mut self) {
-        let Some(vm) = self.vm.as_mut() else { return };
-        let servers: Vec<(String, Vec<(String, String)>)> = {
-            let catalog = self.host.catalog.read().unwrap_or_else(|e| e.into_inner());
-            catalog
-                .servers
-                .iter()
-                .filter(|s| s.error.is_none())
-                .map(|s| {
-                    let tools =
-                        s.tools.iter().filter(|t| t.kind != ToolKind::Protocol).map(|t| (t.method.clone(), t.name.clone())).collect();
-                    (s.ident.clone(), tools)
-                })
-                .collect()
-        };
+        let Some(vm) = self.vm.as_ref() else { return };
+        let mut connecting: Vec<String> = Vec::new();
+        let mut servers: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        for server in &self.host.catalog.read().unwrap_or_else(|e| e.into_inner()).servers {
+            if server.connecting() && self.host.options.wait_for.is_some() {
+                connecting.push(server.ident.clone());
+            } else if server.error.is_none() {
+                servers.push((server.ident.clone(), method_pairs(server)));
+            }
+        }
         let Some(helpers) = vm.helpers.clone() else { return };
-        let bound = &mut vm.bound;
+        let bound = &vm.bound;
         vm.context.with(|ctx| {
             let Ok(helpers) = helpers.restore(&ctx) else { return };
             let Ok(bind) = helpers.get::<_, Function>("bindServer") else { return };
+            let _ = helpers.get::<_, Function>("bindConnecting").and_then(|f| f.call::<_, ()>((connecting,)));
             for (ident, tools) in servers {
-                let methods = bound.get(&ident);
-                let fresh = methods.is_none();
-                let missing: Vec<(String, String)> =
-                    tools.into_iter().filter(|(method, _)| !methods.is_some_and(|m| m.contains(method))).collect();
-                let groups = !methods.is_some_and(|m| m.contains("resources"));
+                let (fresh, missing, groups) = {
+                    let bound = bound.borrow();
+                    let methods = bound.get(&ident);
+                    let missing: Vec<(String, String)> =
+                        tools.into_iter().filter(|(method, _)| !methods.is_some_and(|m| m.contains(method))).collect();
+                    (methods.is_none(), missing, !methods.is_some_and(|m| m.contains("resources")))
+                };
                 if !fresh && missing.is_empty() && !groups {
                     continue;
                 }
@@ -635,6 +728,7 @@ impl Thread {
                 if !ok {
                     continue;
                 }
+                let mut bound = bound.borrow_mut();
                 let entry = bound.entry(ident).or_default();
                 entry.extend(missing.into_iter().map(|(m, _)| m));
                 if groups {

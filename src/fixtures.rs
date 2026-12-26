@@ -287,6 +287,14 @@ pub async fn run_fixture(name: &str) -> Result<(), String> {
             let _ = tokio::io::copy(&mut stdin, &mut sink).await;
             std::future::pending::<()>().await;
         }
+        // Serves tiny once the file named by FIXTURE_GATE exists.
+        "gated" => {
+            let gate = std::env::var("FIXTURE_GATE").map_err(|e| e.to_string())?;
+            while !std::path::Path::new(&gate).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            serve_stdio(Arc::new(tiny_server())).await
+        }
         "exit" => std::process::exit(2),
         other => return Err(format!("Unknown fixture {other}")),
     }
