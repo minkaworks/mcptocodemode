@@ -48,6 +48,32 @@ fn reads_mcp_servers_json_sse_and_skips_disabled_servers() {
 }
 
 #[test]
+fn accepts_a_comment_after_a_trailing_comma() {
+    let parsed = parse_config(
+        r#"{
+        "mcpServers": {
+          "notes": { "command": "node", "args": ["notes.js"] }, // my notes
+          "files": { "command": "node", "args": ["a.js", /* one */] }, /* my files */
+        },
+        "servers": [
+          { "name": "shell", "command": "sh" }, // my shell
+        ],
+      }"#,
+        "a.jsonc",
+        &env(&[]),
+    );
+    assert!(parsed.issues.is_empty(), "{:?}", parsed.issues);
+    assert_eq!(names(&parsed.servers), ["notes", "files", "shell"]);
+    let notes = &parsed.servers[0];
+    assert_eq!(notes.transport, Transport::Stdio);
+    assert_eq!(notes.command.as_deref(), Some("node"));
+    assert_eq!(notes.args, Some(vec!["notes.js".into()]));
+    let files = &parsed.servers[1];
+    assert_eq!(files.args, Some(vec!["a.js".into()]));
+    assert_eq!(parsed.servers[2].command.as_deref(), Some("sh"));
+}
+
+#[test]
 fn reads_grok_and_codex_mcp_servers_toml() {
     let parsed = parse_config(
         r#"
