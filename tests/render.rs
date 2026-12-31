@@ -139,6 +139,25 @@ fn parenthesizes_an_array_of_a_union() {
     assert_eq!(render(json!({ "type": "array", "items": { "type": "string" } })), "string[]");
 }
 
+#[test]
+fn keeps_properties_when_a_union_only_states_requirements() {
+    for key in ["anyOf", "oneOf"] {
+        let ty = render(json!({
+            "type": "object",
+            "properties": { "url": { "type": "string" }, "path": { "type": "string" } },
+            key: [{ "required": ["url"] }, { "required": ["path"] }]
+        }));
+        assert!(ty.contains("url?: string;"), "{key}: {ty}");
+        assert!(ty.contains("path?: string;"), "{key}: {ty}");
+    }
+}
+
+#[test]
+fn still_renders_unions_of_real_types() {
+    assert_eq!(render(json!({ "anyOf": [{ "type": "string" }, { "type": "number" }] })), "string | number");
+    assert_eq!(render(json!({ "oneOf": [{ "type": "string" }, { "type": "null" }] })), "string | null");
+}
+
 // search.test.ts
 fn search_catalog_fixture() -> Catalog {
     catalog_from_flat_tools(&common::tools(json!([
@@ -186,6 +205,25 @@ fn inlines_the_signature_of_the_top_matches_but_not_of_an_empty_sample() {
     assert!(signature.contains("id: string;"));
     let sample = search(&catalog, "", None);
     assert!(sample["hits"].as_array().unwrap().iter().all(|h| h.get("signature").is_none()));
+}
+
+#[test]
+fn describes_a_tool_that_lists_alternative_requirements() {
+    let catalog = catalog_from_servers(&[(
+        "fetch",
+        common::tools(json!([{
+            "name": "fetch",
+            "description": "Fetch by url or by path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "url": { "type": "string" }, "path": { "type": "string" } },
+                "anyOf": [{ "required": ["url"] }, { "required": ["path"] }]
+            }
+        }])),
+    )]);
+    let ts = describe_target(&catalog, "fetch.fetch").unwrap();
+    assert!(ts.contains("url?: string;"), "{ts}");
+    assert!(ts.contains("path?: string;"), "{ts}");
 }
 
 // describe.test.ts. The TypeScript suite ran tsc over the SDK; here the SDK

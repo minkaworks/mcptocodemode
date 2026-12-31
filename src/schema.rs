@@ -70,7 +70,10 @@ pub fn schema_to_type(schema: Option<&Value>, depth: usize, opts: RenderOpts) ->
     if let Some(parts) = union
         && !parts.is_empty()
     {
-        return parts.iter().map(|part| schema_to_type(Some(part), depth, opts)).collect::<Vec<_>>().join(" | ");
+        let rendered: Vec<String> = parts.iter().map(|part| schema_to_type(Some(part), depth, opts)).collect();
+        if rendered.iter().any(|part| part != "unknown") {
+            return rendered.join(" | ");
+        }
     }
     if let Some(Value::Array(types)) = obj.get("type") {
         return types
