@@ -210,6 +210,47 @@ fn renders_local_refs_as_if_written_in_place() {
     assert_eq!(render(json!({ "$ref": "https://example.com/Filter" })), "unknown");
 }
 
+// Types that all refer to each other would render every possible path
+// through them; a fourth open reference stops at `unknown`.
+#[test]
+fn stops_following_refs_beyond_three_open() {
+    let mut defs = serde_json::Map::new();
+    for i in 0..8 {
+        let mut properties = serde_json::Map::new();
+        for j in 0..8 {
+            properties.insert(format!("p{j}"), json!({ "$ref": format!("#/$defs/T{j}") }));
+        }
+        defs.insert(format!("T{i}"), json!({ "type": "object", "properties": properties }));
+    }
+    let ty = render(json!({ "$ref": "#/$defs/T0", "$defs": defs }));
+    assert!(ty.contains("p0?:"), "{ty}");
+    assert!(ty.len() < 50 * 1024, "renders {} bytes", ty.len());
+}
+
+// `~1` and `~0` stand for `/` and `~` in a pointer segment.
+#[test]
+fn unescapes_json_pointer_segments() {
+    let inner = json!({ "type": "object", "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] });
+    let in_place = render(json!({ "type": "object", "properties": { "x": inner.clone() }, "required": ["x"] }));
+    // A definition named `a/b` is referenced as `#/$defs/a~1b`.
+    let ty = render(json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/$defs/a~1b" } },
+        "required": ["x"],
+        "$defs": { "a/b": inner.clone() }
+    }));
+    assert_eq!(ty, in_place, "{ty}");
+    // `~0` stands for `~`, and `~1` is replaced first, so `#/$defs/a~01b`
+    // names the definition `a~1b` rather than `a/b`.
+    let ty = render(json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/$defs/a~01b" } },
+        "required": ["x"],
+        "$defs": { "a~1b": inner }
+    }));
+    assert_eq!(ty, in_place, "{ty}");
+}
+
 // search.test.ts
 fn search_catalog_fixture() -> Catalog {
     catalog_from_flat_tools(&common::tools(json!([

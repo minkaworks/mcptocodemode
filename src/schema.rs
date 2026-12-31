@@ -47,6 +47,12 @@ fn doc_line(description: Option<&Value>, indent: &str, opts: RenderOpts) -> Stri
     format!("{indent}/** {text} */\n")
 }
 
+/// A JSON pointer segment, unescaped: `~1` is `/` and `~0` is `~`. Replacing
+/// `~1` first keeps `~01` a `~1` rather than a `/`.
+fn unescape(segment: &str) -> String {
+    segment.replace("~1", "/").replace("~0", "~")
+}
+
 /// The value a local `#/$defs/...` or `#/definitions/...` pointer names.
 fn ref_target<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     let pointer = reference.strip_prefix("#/")?;
@@ -56,9 +62,9 @@ fn ref_target<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
         return None;
     }
     let name = parts.next()?;
-    let mut target = root.get(container)?.get(name)?;
+    let mut target = root.get(container)?.get(unescape(name).as_str())?;
     for part in parts {
-        target = target.as_object()?.get(part)?;
+        target = target.as_object()?.get(unescape(part).as_str())?;
     }
     Some(target)
 }
@@ -71,15 +77,17 @@ pub fn schema_to_type(schema: Option<&Value>, depth: usize, opts: RenderOpts) ->
 }
 
 /// `root` is the schema the render started at, where a local `$ref` looks.
-/// `open` holds the references being rendered, so a schema that refers to
-/// itself stops at `unknown` instead of looping forever.
+/// `open` holds the references being rendered. A repeated one stops at
+/// `unknown` instead of looping forever, and so does a fourth: types that all
+/// refer to each other would otherwise render every possible path.
 fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, open: &mut Vec<String>) -> String {
     let Some(schema) = schema else { return "unknown".into() };
     let Some(obj) = schema.as_object() else {
         return "unknown".into();
     };
     if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
-        if !open.iter().any(|r| r == reference)
+        if open.len() < 3
+            && !open.iter().any(|r| r == reference)
             && let Some(target) = ref_target(root, reference)
         {
             open.push(reference.into());
