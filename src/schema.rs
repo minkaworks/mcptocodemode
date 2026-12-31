@@ -47,11 +47,56 @@ fn doc_line(description: Option<&Value>, indent: &str, opts: RenderOpts) -> Stri
     format!("{indent}/** {text} */\n")
 }
 
+/// A JSON pointer segment, unescaped: `~1` is `/` and `~0` is `~`. Replacing
+/// `~1` first keeps `~01` a `~1` rather than a `/`.
+fn unescape(segment: &str) -> String {
+    segment.replace("~1", "/").replace("~0", "~")
+}
+
+/// The value a local `#/$defs/...` or `#/definitions/...` pointer names.
+fn ref_target<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let pointer = reference.strip_prefix("#/")?;
+    let mut parts = pointer.split('/');
+    let container = parts.next()?;
+    if container != "$defs" && container != "definitions" {
+        return None;
+    }
+    let name = parts.next()?;
+    let mut target = root.get(container)?.get(unescape(name).as_str())?;
+    for part in parts {
+        target = target.as_object()?.get(unescape(part).as_str())?;
+    }
+    Some(target)
+}
+
+/// The TypeScript type of `schema`. A local `$ref` renders as if the schema
+/// it names was written in place.
 pub fn schema_to_type(schema: Option<&Value>, depth: usize, opts: RenderOpts) -> String {
+    let Some(schema) = schema else { return "unknown".into() };
+    render(schema, Some(schema), depth, opts, &mut Vec::new())
+}
+
+/// `root` is the schema the render started at, where a local `$ref` looks.
+/// `open` holds the references being rendered. A repeated one stops at
+/// `unknown` instead of looping forever, and so does a fourth: types that all
+/// refer to each other would otherwise render every possible path.
+fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, open: &mut Vec<String>) -> String {
     let Some(schema) = schema else { return "unknown".into() };
     let Some(obj) = schema.as_object() else {
         return "unknown".into();
     };
+    if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
+        if open.len() < 3
+            && !open.iter().any(|r| r == reference)
+            && let Some(target) = ref_target(root, reference)
+        {
+            open.push(reference.into());
+            let ty = render(root, Some(target), depth, opts, open);
+            open.pop();
+            return ty;
+        }
+        return "unknown".into();
+    }
     if let Some(constant) = obj.get("const") {
         return literal(constant);
     }
@@ -70,7 +115,7 @@ pub fn schema_to_type(schema: Option<&Value>, depth: usize, opts: RenderOpts) ->
     if let Some(parts) = union
         && !parts.is_empty()
     {
-        let rendered: Vec<String> = parts.iter().map(|part| schema_to_type(Some(part), depth, opts)).collect();
+        let rendered: Vec<String> = parts.iter().map(|part| render(root, Some(part), depth, opts, open)).collect();
         if rendered.iter().any(|part| part != "unknown") {
             return rendered.join(" | ");
         }
@@ -81,17 +126,17 @@ pub fn schema_to_type(schema: Option<&Value>, depth: usize, opts: RenderOpts) ->
             .map(|t| {
                 let mut copy = obj.clone();
                 copy.insert("type".into(), t.clone());
-                schema_to_type(Some(&Value::Object(copy)), depth, opts)
+                render(root, Some(&Value::Object(copy)), depth, opts, open)
             })
             .collect::<Vec<_>>()
             .join(" | ");
     }
     let kind = obj.get("type").and_then(Value::as_str);
     if kind == Some("object") || obj.get("properties").is_some_and(|p| !p.is_null()) {
-        return object_type(obj, depth, opts);
+        return object_type(root, obj, depth, opts, open);
     }
     match kind {
-        Some("array") => array_type(obj, depth, opts),
+        Some("array") => array_type(root, obj, depth, opts, open),
         Some("string") => "string".into(),
         Some("number") | Some("integer") => "number".into(),
         Some("boolean") => "boolean".into(),
@@ -100,7 +145,7 @@ pub fn schema_to_type(schema: Option<&Value>, depth: usize, opts: RenderOpts) ->
     }
 }
 
-fn object_type(schema: &serde_json::Map<String, Value>, depth: usize, opts: RenderOpts) -> String {
+fn object_type(root: &Value, schema: &serde_json::Map<String, Value>, depth: usize, opts: RenderOpts, open: &mut Vec<String>) -> String {
     let empty = serde_json::Map::new();
     let properties = schema.get("properties").and_then(Value::as_object).unwrap_or(&empty);
     let required: Vec<&str> =
@@ -116,12 +161,12 @@ fn object_type(schema: &serde_json::Map<String, Value>, depth: usize, opts: Rend
             pad,
             prop_key(key),
             optional,
-            schema_to_type(Some(value), depth + 1, opts)
+            render(root, Some(value), depth + 1, opts, open)
         ));
     }
     match schema.get("additionalProperties") {
         Some(extra @ Value::Object(_)) => {
-            lines.push(format!("{pad}[key: string]: {};", schema_to_type(Some(extra), depth + 1, opts)));
+            lines.push(format!("{pad}[key: string]: {};", render(root, Some(extra), depth + 1, opts, open)));
         }
         Some(Value::Bool(true)) => lines.push(format!("{pad}[key: string]: unknown;")),
         _ => {}
@@ -136,12 +181,12 @@ fn object_type(schema: &serde_json::Map<String, Value>, depth: usize, opts: Rend
     format!("{{\n{}\n{end}}}", lines.join("\n"))
 }
 
-fn array_type(schema: &serde_json::Map<String, Value>, depth: usize, opts: RenderOpts) -> String {
+fn array_type(root: &Value, schema: &serde_json::Map<String, Value>, depth: usize, opts: RenderOpts, open: &mut Vec<String>) -> String {
     if let Some(Value::Array(items)) = schema.get("items") {
-        let parts: Vec<String> = items.iter().map(|item| schema_to_type(Some(item), depth, opts)).collect();
+        let parts: Vec<String> = items.iter().map(|item| render(root, Some(item), depth, opts, open)).collect();
         return format!("[{}]", parts.join(", "));
     }
-    let item = schema_to_type(schema.get("items"), depth, opts);
+    let item = render(root, schema.get("items"), depth, opts, open);
     // `A | B[]` is A or an array of B. An array of the union needs parentheses.
     if item.contains(" | ") { format!("({item})[]") } else { format!("{item}[]") }
 }
