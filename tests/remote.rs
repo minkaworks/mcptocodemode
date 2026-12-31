@@ -30,6 +30,16 @@ fn accepted(mut stream: &TcpStream) {
     stream.write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").unwrap();
 }
 
+/// Wait for the other request of a pair. Gives up after 10 s, so a bug fails the test instead of hanging it.
+fn wait_until(ready: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Serve on a free port, one thread per connection. With `legacy`, answers go to the GET stream.
 fn serve(legacy: bool) -> (ServerSpec, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -92,10 +102,13 @@ fn handle(stream: TcpStream, legacy: bool, seen: &Seen, get: &Mutex<Option<TcpSt
         "aborted" => "data: {\"jsonrpc\"".into(),
         "misrouted" => {
             *owed.lock().unwrap() = Some(id.clone());
+            // Close only once the other request is here: with no other stream open, the client is right to give up.
+            wait_until(|| seen.lock().unwrap().iter().any(|name| name == "carrier"));
             String::new()
         }
         "carrier" => {
             // Answer the other request here, after its own stream is long gone.
+            wait_until(|| owed.lock().unwrap().is_some());
             std::thread::sleep(Duration::from_millis(300));
             text(&owed.lock().unwrap().take().unwrap(), "late") + &text(id, "carried")
         }
