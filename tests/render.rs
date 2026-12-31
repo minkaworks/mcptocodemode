@@ -158,6 +158,58 @@ fn still_renders_unions_of_real_types() {
     assert_eq!(render(json!({ "oneOf": [{ "type": "string" }, { "type": "null" }] })), "string | null");
 }
 
+// Servers written with nested models, e.g. Pydantic, send a local $ref
+// instead of the schema itself.
+#[test]
+fn renders_local_refs_as_if_written_in_place() {
+    let filter = json!({
+        "type": "object",
+        "properties": { "status": { "enum": ["open", "closed"] }, "limit": { "type": "integer" } },
+        "required": ["status"]
+    });
+    // A property that is a local $ref, under #/$defs and the older #/definitions.
+    for defs in ["$defs", "definitions"] {
+        let ty = render(json!({
+            "type": "object",
+            "properties": { "filter": { "$ref": format!("#/{defs}/Filter") } },
+            "required": ["filter"],
+            defs: { "Filter": filter.clone() }
+        }));
+        let in_place = render(json!({ "type": "object", "properties": { "filter": filter.clone() }, "required": ["filter"] }));
+        assert_eq!(ty, in_place, "{defs}: {ty}");
+    }
+    // The same reference inside an array and inside anyOf.
+    assert_eq!(
+        render(json!({
+            "type": "object",
+            "properties": { "filters": { "type": "array", "items": { "$ref": "#/$defs/Filter" } } },
+            "$defs": { "Filter": filter.clone() }
+        })),
+        render(json!({ "type": "object", "properties": { "filters": { "type": "array", "items": filter.clone() } } }))
+    );
+    assert_eq!(
+        render(json!({ "anyOf": [{ "$ref": "#/$defs/Filter" }, { "type": "string" }], "$defs": { "Filter": filter } })),
+        render(json!({ "anyOf": [filter, { "type": "string" }] }))
+    );
+    // A schema that refers to itself must not loop forever. `unknown` is fine
+    // at the point where it repeats.
+    let ty = render(json!({
+        "$ref": "#/$defs/Node",
+        "$defs": { "Node": {
+            "type": "object",
+            "properties": { "value": { "type": "string" }, "next": { "$ref": "#/$defs/Node" } },
+            "required": ["value"]
+        } }
+    }));
+    assert!(ty.contains("value: string;"), "{ty}");
+    assert!(ty.contains("next?:"), "{ty}");
+    // A reference that does not resolve stays `unknown`; only local
+    // #/$defs and #/definitions references resolve.
+    let ty = render(json!({ "type": "object", "properties": { "x": { "$ref": "#/$defs/Missing" } } }));
+    assert!(ty.contains("x?: unknown;"), "{ty}");
+    assert_eq!(render(json!({ "$ref": "https://example.com/Filter" })), "unknown");
+}
+
 // search.test.ts
 fn search_catalog_fixture() -> Catalog {
     catalog_from_flat_tools(&common::tools(json!([
@@ -243,6 +295,52 @@ fn describe_renders_the_sdk_and_dotted_methods() {
     assert!(describe_target(&cal, "notes.resources.read").unwrap().contains("uri: string;"));
     assert!(describe_target(&cal, "google_calendar.list_events").unwrap().contains("google_calendar.list_events(input: {"));
     assert!(describe_target(&cal, "notes.prompts.get").unwrap().contains("notes.prompts.get(input: {"));
+}
+
+#[test]
+fn describes_local_refs_in_input_and_output_schemas() {
+    let catalog = catalog_from_servers(&[(
+        "issues",
+        common::tools(json!([
+            {
+                "name": "find",
+                "description": "Find issues.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "filter": { "$ref": "#/$defs/Filter" } },
+                    "required": ["filter"],
+                    "$defs": { "Filter": {
+                        "type": "object",
+                        "properties": { "status": { "enum": ["open", "closed"] }, "limit": { "type": "integer" } },
+                        "required": ["status"]
+                    } }
+                }
+            },
+            {
+                "name": "read",
+                "description": "Read one issue.",
+                "inputSchema": { "type": "object", "properties": {} },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": { "issue": { "$ref": "#/$defs/Issue" } },
+                    "required": ["issue"],
+                    "$defs": { "Issue": { "type": "object", "properties": { "title": { "type": "string" } }, "required": ["title"] } }
+                }
+            }
+        ])),
+    )]);
+    // The issue's example: the fields of Filter, as if written in place.
+    let find = describe_target(&catalog, "issues.find").unwrap();
+    let compact: String = find.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(compact.contains("find(input: { filter: { status: \"open\" | \"closed\"; limit?: number; }; }): Promise<unknown>;"), "{find}");
+    // A $ref in an outputSchema shows in the Promise type.
+    let read = describe_target(&catalog, "issues.read").unwrap();
+    let compact: String = read.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(compact.contains("Promise<{ issue: { title: string; }; }>;"), "{read}");
+    // A search hit inlines the same signature.
+    let found = search(&catalog, "find issues", None);
+    let signature = found["hits"][0]["signature"].as_str().unwrap();
+    assert!(signature.contains("status: \"open\" | \"closed\";"), "{signature}");
 }
 
 // ident.test.ts
