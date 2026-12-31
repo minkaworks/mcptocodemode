@@ -473,6 +473,31 @@ pub fn parse_json_loose(text: &str) -> Result<Value, String> {
     }
 }
 
+/// First index at or after `start` that is not whitespace or a comment.
+fn skip_json_blanks(chars: &[char], mut j: usize) -> usize {
+    loop {
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        match chars.get(j) {
+            Some('/') if chars.get(j + 1) == Some(&'/') => {
+                j += 2;
+                while j < chars.len() && chars[j] != '\n' {
+                    j += 1;
+                }
+            }
+            Some('/') if chars.get(j + 1) == Some(&'*') => {
+                j += 2;
+                while j < chars.len() && !(chars[j] == '*' && chars.get(j + 1) == Some(&'/')) {
+                    j += 1;
+                }
+                j += 2;
+            }
+            _ => return j,
+        }
+    }
+}
+
 fn strip_json_comments(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -516,15 +541,9 @@ fn strip_json_comments(text: &str) -> String {
             i += 2;
             continue;
         }
-        if c == ',' {
-            let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if matches!(chars.get(j), Some('}') | Some(']')) {
-                i += 1;
-                continue;
-            }
+        if c == ',' && matches!(chars.get(skip_json_blanks(&chars, i + 1)), Some('}') | Some(']')) {
+            i += 1;
+            continue;
         }
         out.push(c);
         i += 1;
