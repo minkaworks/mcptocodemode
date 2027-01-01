@@ -105,6 +105,26 @@ fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, 
     {
         return values.iter().map(literal).collect::<Vec<_>>().join(" | ");
     }
+    // Every part applies, and so do the keywords next to `allOf`. A part that
+    // does not render says nothing about the type, so it is left out.
+    if let Some(Value::Array(parts)) = obj.get("allOf") {
+        let mut own = obj.clone();
+        own.remove("allOf");
+        let own = Value::Object(own);
+        let mut rendered: Vec<String> =
+            std::iter::once(&own).chain(parts).map(|part| render(root, Some(part), depth, opts, open)).collect();
+        rendered.retain(|part| part != "unknown");
+        return match rendered.len() {
+            0 => "unknown".into(),
+            1 => rendered.remove(0),
+            // `A | B & C` is A, or B and C. A union part needs parentheses.
+            _ => rendered
+                .iter()
+                .map(|part| if part.contains(" | ") { format!("({part})") } else { part.clone() })
+                .collect::<Vec<_>>()
+                .join(" & "),
+        };
+    }
     let union = match obj.get("oneOf") {
         Some(Value::Array(parts)) => Some(parts),
         _ => match obj.get("anyOf") {
@@ -187,8 +207,9 @@ fn array_type(root: &Value, schema: &serde_json::Map<String, Value>, depth: usiz
         return format!("[{}]", parts.join(", "));
     }
     let item = render(root, schema.get("items"), depth, opts, open);
-    // `A | B[]` is A or an array of B. An array of the union needs parentheses.
-    if item.contains(" | ") { format!("({item})[]") } else { format!("{item}[]") }
+    // `A | B[]` is A or an array of B. An array of the union needs parentheses,
+    // and so does an array of an intersection.
+    if item.contains(" | ") || item.contains(" & ") { format!("({item})[]") } else { format!("{item}[]") }
 }
 
 /// Argument type for a tool. No required fields makes the argument optional.
