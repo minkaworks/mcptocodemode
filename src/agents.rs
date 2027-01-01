@@ -1,6 +1,6 @@
 //! The coding agents MCPtoCodeMode can be added to, and how each is changed.
 
-use crate::config::{Env, parse_config};
+use crate::config::{Env, parse_config, parse_json_loose};
 use crate::discover::Platform;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -8,6 +8,9 @@ use std::time::Duration;
 
 /// The name MCPtoCodeMode is registered under in every agent.
 pub const AGENT_SERVER_NAME: &str = "codemode";
+
+/// Where OpenCode lists servers, as JSON pointers: `mcp`, and `mcp.servers` since OpenCode 2.
+const OPENCODE_GROUPS: &[&str] = &["/mcp", "/mcp/servers"];
 
 #[derive(Debug, Clone)]
 pub struct AgentEnvironment {
@@ -85,8 +88,8 @@ impl AgentTarget {
             }
             How::OpenCode => {
                 // OpenCode has no `mcp remove`, so an update removes the old entry from the file first.
-                if has_server(&self.file) {
-                    edit_json(&self.file, ("mcp", AGENT_SERVER_NAME), None)?;
+                if has_opencode_server(&self.file) {
+                    remove_json(&self.file, OPENCODE_GROUPS, AGENT_SERVER_NAME)?;
                 }
                 let mut argv: Vec<String> = ["mcp", "add", "--global", AGENT_SERVER_NAME, "--"].map(String::from).to_vec();
                 argv.extend(tail());
@@ -96,7 +99,7 @@ impl AgentTarget {
                 let mut entry = Map::new();
                 entry.insert("command".into(), command.into());
                 entry.insert("args".into(), Value::Array(args.iter().map(|a| Value::String(a.clone())).collect()));
-                edit_json(&self.file, ("mcpServers", AGENT_SERVER_NAME), Some(Value::Object(entry)))
+                edit_json(&self.file, ("mcpServers", AGENT_SERVER_NAME), Value::Object(entry))
             }
         }
     }
@@ -107,8 +110,8 @@ impl AgentTarget {
             How::Codex => self.run("codex", &["mcp", "remove", AGENT_SERVER_NAME]).await,
             How::Grok => self.run("grok", &["mcp", "remove", AGENT_SERVER_NAME]).await,
             How::Pi => self.run("pi", &["mcp", "remove", AGENT_SERVER_NAME]).await,
-            How::OpenCode => edit_json(&self.file, ("mcp", AGENT_SERVER_NAME), None),
-            How::EditFile => edit_json(&self.file, ("mcpServers", AGENT_SERVER_NAME), None),
+            How::OpenCode => remove_json(&self.file, OPENCODE_GROUPS, AGENT_SERVER_NAME),
+            How::EditFile => remove_json(&self.file, &["/mcpServers"], AGENT_SERVER_NAME),
         }
     }
 
@@ -181,7 +184,7 @@ pub fn detect_agents(context: &AgentEnvironment) -> Vec<AgentTarget> {
         tilde(&opencode, context),
         "opencode mcp add",
         on("opencode"),
-        has_server(&json) || has_server(&jsonc),
+        has_opencode_server(&json) || has_opencode_server(&jsonc),
         How::OpenCode,
         opencode,
     ));
@@ -217,46 +220,75 @@ fn has_server(file: &Path) -> bool {
     parsed.servers.iter().any(|s| s.name == AGENT_SERVER_NAME)
 }
 
-/// Set or delete one key in a JSON config, after copying the file to
+/// Whether an OpenCode config lists `codemode` in any of the places OpenCode reads.
+fn has_opencode_server(file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else { return false };
+    let Ok(config) = parse_json_loose(&text) else { return false };
+    OPENCODE_GROUPS.iter().any(|group| config.pointer(group).and_then(|servers| servers.get(AGENT_SERVER_NAME)).is_some())
+}
+
+/// Set one key in a JSON config, after copying the file to
 /// `<file>.mcptocodemode.bak`. A file with comments is left alone, since
 /// rewriting it would drop them.
-pub fn edit_json(file: &Path, key_path: (&str, &str), value: Option<Value>) -> Result<(), String> {
+pub fn edit_json(file: &Path, key_path: (&str, &str), value: Value) -> Result<(), String> {
+    let (group, key) = key_path;
+    let mut config = read_json(file, &format!("{group}.{key}"))?;
+    let mut servers = match config.get(group) {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    };
+    servers.insert(key.to_string(), value);
+    config[group] = Value::Object(servers);
+    write_json(file, &config)
+}
+
+/// Delete one key from every group (a JSON pointer) that has it, with the same
+/// backup and the same refusal as `edit_json`. Fails when no group has it.
+fn remove_json(file: &Path, groups: &[&str], key: &str) -> Result<(), String> {
+    let places: Vec<String> = groups.iter().map(|group| format!("{}.{key}", group[1..].replace('/', "."))).collect();
+    let places = places.join(" or ");
+    let mut config = read_json(file, &places)?;
+    let mut removed = false;
+    for group in groups {
+        if let Some(Value::Object(servers)) = config.pointer_mut(group) {
+            removed |= servers.shift_remove(key).is_some();
+        }
+    }
+    if !removed {
+        return Err(format!("{} has no {places}. Nothing was removed", file.display()));
+    }
+    write_json(file, &config)
+}
+
+/// The object in a JSON config, empty when there is none. `places` is what to edit by hand if it has comments.
+fn read_json(file: &Path, places: &str) -> Result<Value, String> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(crate::config::io_message(&error)),
     };
-    let (group, key) = key_path;
-    let mut config = Map::new();
-    if !text.trim().is_empty() {
-        config = match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Object(map)) => map,
-            Ok(_) => Map::new(),
-            Err(_) => {
-                return Err(format!("{} is not plain JSON (it may have comments). Edit it by hand: {group}.{key}", file.display()));
-            }
-        };
+    if text.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    match serde_json::from_str::<Value>(&text) {
+        Ok(config @ Value::Object(_)) => Ok(config),
+        Ok(_) => Ok(Value::Object(Map::new())),
+        Err(_) => Err(format!("{} is not plain JSON (it may have comments). Edit it by hand: {places}", file.display())),
+    }
+}
+
+/// Replace a JSON config, after copying the old file to its backup.
+fn write_json(file: &Path, config: &Value) -> Result<(), String> {
+    let has_text = std::fs::metadata(file).is_ok_and(|meta| meta.len() > 0);
+    if has_text {
         std::fs::copy(file, format!("{}.mcptocodemode.bak", file.display())).map_err(|e| crate::config::io_message(&e))?;
     }
-    let mut servers = match config.get(group) {
-        Some(Value::Object(map)) => map.clone(),
-        _ => Map::new(),
-    };
-    match value {
-        None => {
-            servers.shift_remove(key);
-        }
-        Some(value) => {
-            servers.insert(key.to_string(), value);
-        }
-    }
-    config.insert(group.to_string(), Value::Object(servers));
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| crate::config::io_message(&e))?;
     }
     let temp = PathBuf::from(format!("{}.{}.tmp", file.display(), std::process::id()));
-    let mode = if text.is_empty() { 0o600 } else { file_mode(file) };
-    let body = format!("{}\n", crate::jsstr::pretty(&Value::Object(config)));
+    let mode = if has_text { file_mode(file) } else { 0o600 };
+    let body = format!("{}\n", crate::jsstr::pretty(config));
     crate::cache::write_with_mode(&temp, &body, mode).map_err(|e| crate::config::io_message(&e))?;
     std::fs::rename(&temp, file).map_err(|e| crate::config::io_message(&e))
 }

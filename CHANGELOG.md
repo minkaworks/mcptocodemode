@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- `setup --remove` takes MCPtoCodeMode out of OpenCode 2, which lists servers under `mcp.servers`, as well as out of `mcp`. It used to leave the entry and report success. When there is nothing to remove from the file, it now says so and counts the agent as failed.
+
 ## [0.7.1] - 2027-01-01
 
 ### Changed

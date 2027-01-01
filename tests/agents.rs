@@ -129,6 +129,72 @@ async fn only_touches_the_agents_asked_for_changes_nothing_on_a_dry_run_and_refu
 }
 
 #[tokio::test]
+async fn removes_the_opencode_2_entry_under_mcp_servers() {
+    let machine = Machine::new(&["opencode"]);
+    let opencode = machine.home.join(".config/opencode");
+    fs::create_dir_all(&opencode).unwrap();
+    fs::write(opencode.join("opencode.json"), r#"{"mcp":{"servers":{"codemode":{"type":"local","command":["mcptocodemode","serve"]}}}}"#)
+        .unwrap();
+    let removal = machine.setup(SetupOptions { yes: true, remove: true, agents: Some(ids(&["opencode"])), ..Default::default() }).await;
+    assert_eq!(removal.changed, ids(&["opencode"]));
+    let config = machine.read(".config/opencode/opencode.json");
+    assert!(config["mcp"]["servers"]["codemode"].is_null(), "{config}");
+}
+
+#[tokio::test]
+async fn removes_opencode_entries_from_both_places_and_keeps_the_other_servers() {
+    let machine = Machine::new(&["opencode"]);
+    let opencode = machine.home.join(".config/opencode");
+    fs::create_dir_all(&opencode).unwrap();
+    let ours = json!({ "type": "local", "command": ["mcptocodemode", "serve"] });
+    let other = json!({ "type": "local", "command": ["keep"] });
+    let before = json!({ "mcp": { "codemode": ours, "old": other, "servers": { "codemode": ours, "new": other } } });
+    fs::write(opencode.join("opencode.json"), before.to_string()).unwrap();
+    let removal = machine.setup(SetupOptions { yes: true, remove: true, agents: Some(ids(&["opencode"])), ..Default::default() }).await;
+    assert_eq!(removal.changed, ids(&["opencode"]));
+    assert_eq!(machine.read(".config/opencode/opencode.json"), json!({ "mcp": { "old": other, "servers": { "new": other } } }));
+}
+
+#[tokio::test]
+async fn finds_an_old_opencode_entry_next_to_mcp_servers_and_an_update_clears_both_places() {
+    let machine = Machine::new(&["opencode"]);
+    let opencode = machine.home.join(".config/opencode");
+    fs::create_dir_all(&opencode).unwrap();
+    let ours = json!({ "type": "local", "command": ["mcptocodemode", "serve"] });
+    let other = json!({ "type": "local", "command": ["keep"] });
+    let after = json!({ "mcp": { "servers": { "new": other } } });
+    let options = SetupOptions { yes: true, agents: Some(ids(&["opencode"])), ..Default::default() };
+
+    let old = json!({ "mcp": { "codemode": ours, "servers": { "new": other } } });
+    fs::write(opencode.join("opencode.json"), old.to_string()).unwrap();
+    let removal = machine.setup(SetupOptions { remove: true, ..options.clone() }).await;
+    assert_eq!(removal.changed, ids(&["opencode"]));
+    assert_eq!(machine.read(".config/opencode/opencode.json"), after);
+
+    let both = json!({ "mcp": { "codemode": ours, "servers": { "codemode": ours, "new": other } } });
+    fs::write(opencode.join("opencode.json"), both.to_string()).unwrap();
+    let update = machine.setup(options).await;
+    assert_eq!(update.changed, ids(&["opencode"]));
+    // The fake CLI adds nothing back, so this is the file `opencode mcp add` starts from.
+    assert_eq!(machine.read(".config/opencode/opencode.json"), after);
+    assert_eq!(machine.read(".config/opencode/opencode.json.mcptocodemode.bak"), both);
+}
+
+#[tokio::test]
+async fn does_not_report_success_when_no_opencode_entry_was_removed() {
+    let machine = Machine::new(&["opencode"]);
+    let opencode = machine.home.join(".config/opencode");
+    fs::create_dir_all(&opencode).unwrap();
+    // The entry is in the commented file, which setup leaves alone. The plain one has nothing to remove.
+    let commented = "{\n  // mine\n  \"mcp\": { \"codemode\": { \"type\": \"local\", \"command\": [\"x\"] } }\n}\n";
+    fs::write(opencode.join("opencode.jsonc"), commented).unwrap();
+    fs::write(opencode.join("opencode.json"), r#"{"mcp":{"other":{"type":"local","command":["keep"]}}}"#).unwrap();
+    let removal = machine.setup(SetupOptions { yes: true, remove: true, agents: Some(ids(&["opencode"])), ..Default::default() }).await;
+    assert_eq!(fs::read_to_string(opencode.join("opencode.jsonc")).unwrap(), commented);
+    assert!(removal.changed.is_empty(), "{removal:?}");
+}
+
+#[tokio::test]
 async fn does_nothing_without_a_terminal_unless_told_yes() {
     let machine = Machine::new(&["claude"]);
     let result = machine.setup(SetupOptions::default()).await;
