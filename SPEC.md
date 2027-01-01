@@ -241,7 +241,7 @@ A request waits only for the servers it uses. `search` with a `server`, and `des
 
 A host may keep each server's tool list from an earlier connect and serve the catalog from it. Such a server can be searched, described, and bound in the sandbox before it connects. It connects in the background or on its first call. When it connects, its live tool list replaces the kept one for later runs, and a call to a tool it no longer has fails with the server's own answer. A server that fails on that connect is reported like a failed handshake. A kept list is keyed by everything in the server's config, credentials included, and the credentials themselves are not stored.
 
-The host answers the MCP handshake before every server has connected. `search`, `describe`, and `execute` wait until each server without a kept list has connected or failed.
+The host answers the MCP handshake before every server has connected.
 
 Restart the server to pick up tools, resources, or prompts that appear later on a server that is already connected.
 

@@ -1,10 +1,6 @@
 # Contributing
 
-This repository follows the [minkaworks repository standard](STANDARD.md), revision 2. Exceptions: the Node.js rules for CI and publishing map to a Rust crate released as GitHub binaries, as the standard's "This repository" section describes.
-
-## License
-
-A contribution is licensed under the MIT license in [LICENSE](LICENSE).
+Contributions are licensed under the [MIT license](LICENSE).
 
 ## Setup
 
@@ -22,7 +18,7 @@ That is the whole gate, and CI runs the same three commands on Linux, macOS and 
 
 `cargo build --release` writes `target/release/mcptocodemode`, built for size: `opt-level = "s"`, LTO, one codegen unit, stripped. To try it as `cm`, symlink it under that name.
 
-Source layout: `src/main.rs` is the CLI. `src/mcp/` is the MCP JSON-RPC layer (stdio, Streamable HTTP, legacy SSE, in-memory) written for wire parity with the TypeScript SDK the 0.6 releases used. `src/sandbox.rs` runs QuickJS through rquickjs on one thread per session. `src/upstream.rs` connects to upstream servers, `src/oauth.rs` signs in to remote ones, and `src/registry.rs` reads the MCP registry.
+Source layout: `src/main.rs` is the CLI. `src/mcp/` is the MCP JSON-RPC layer (stdio, Streamable HTTP, legacy SSE, in-memory) and keeps the wire format of the official TypeScript SDK. `src/sandbox.rs` runs QuickJS through rquickjs on one thread per session. `src/upstream.rs` connects to upstream servers, `src/oauth.rs` signs in to remote ones, and `src/registry.rs` reads the MCP registry.
 
 ## Changes
 
@@ -45,8 +41,6 @@ Use the pull request template. CI runs `cargo fmt --check`, `cargo clippy --lock
 [`.github/workflows/release.yml`](.github/workflows/release.yml) checks that the tag is on `main` and matches the version and the changelog, creates the GitHub release from that changelog section, builds `mcptocodemode-<target>.tar.gz` (`.zip` on Windows) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, smoke-tests each native build, and uploads them with `SHA256SUMS`. Rerunning it for a tag keeps the release and replaces the assets. The install script at `tools.minkaworks.com` is published separately from these assets.
 
 A prerelease version such as `0.8.0-rc.1` makes a GitHub prerelease and skips the dated-section check.
-
-The npm package is no longer published. Do not run `npm publish`.
 
 ## Conduct and vulnerabilities
 

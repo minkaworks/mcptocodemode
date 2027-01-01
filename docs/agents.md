@@ -1,6 +1,6 @@
 # Agents
 
-`cm setup` configures these for you. This page is for doing it by hand, and for
+`mcptocodemode setup` configures these for you. This page is for doing it by hand, and for
 hiding the upstream tools so the agent sees only Code Mode's three.
 
 ## By hand
@@ -54,9 +54,9 @@ pi mcp add codemode -- mcptocodemode serve
 mcptocodemode serve --config /path/to/servers.json
 ```
 
-Leave `--config` out to use the configs it [discovers](configuration.md#discovery). 
+Leave `--config` out to use the configs it [discovers](configuration.md#discovery).
 
-Tested end to end, each agent answering a question through the three tools while MCPtoCodeMode read that agent's config: Claude Code 2.1, Codex 0.163, OpenCode 2.1, Pi 1.3, and Grok 1.0. Cursor's config format is covered by tests; its agent was not run.
+Tested end to end with 0.6.1, each agent answering a question through the three tools while MCPtoCodeMode read that agent's config: Claude Code 2.1, Codex 0.163, OpenCode 2.1, Pi 1.3, and Grok 1.0. Cursor's config format is covered by tests; its agent was not run.
 
 ## Expose only three tools
 
@@ -68,7 +68,7 @@ Tested end to end, each agent answering a question through the three tools while
    { "mcpServers": { "notes": { "command": "your-notes-server", "args": [] } } }
    ```
 
-2. Check it with `cm doctor --config /absolute/path/servers.json`, then connect with `cm list --config /absolute/path/servers.json`. Only `list` starts the servers.
+2. Check it with `mcptocodemode doctor --config /absolute/path/servers.json`, then connect with `mcptocodemode list --config /absolute/path/servers.json`. Only `list` starts the servers.
 3. Point the agent's `codemode` entry at the file:
 
    ```json

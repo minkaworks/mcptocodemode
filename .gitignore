@@ -1,13 +1,8 @@
-# dependencies
-node_modules
-
 # build
-dist
-*.tsbuildinfo
+/target
 
-# logs and coverage
+# logs
 *.log
-coverage
 
 # secrets
 .env
@@ -20,6 +15,3 @@ coverage
 .vscode/
 *.swp
 *~
-
-# rust
-/target
