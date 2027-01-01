@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.1] - 2027-01-01
+
 ### Changed
 
 - The documentation describes the Rust binary only. `REPORT.md` keeps the results and says which version they measured, and `SECURITY.md` lists 0.7.x as the supported version.
@@ -14,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `describe`, `search` signatures and `cm sdk` resolve local `$ref`s (`#/$defs/...` and `#/definitions/...`) instead of showing `unknown`. Servers written in Python with nested Pydantic models send these. A type that refers to itself shows `unknown` where it repeats.
+- A tool whose schema has `properties` next to `anyOf` or `oneOf` alternatives that only list required fields shows its parameters. It used to lose all of them.
+- A config with a comment after a trailing comma is accepted.
 - `describe`, `search` signatures and `cm sdk` show the fields of a parameter whose schema is an `allOf`, instead of `unknown`. Pydantic v1 writes one for a nested model with a default or description. A field that any part requires is required, and so is `input` when the whole schema requires a field.
 - Reading a large answer from a remote server takes time in proportion to its size. The event stream parser searched the whole buffer again for every chunk that arrived.
 - A call to a remote server fails at once when the server closes the response stream without an answer. It used to wait until the run timed out, which also lost the session's `state`. The call is not sent again. With legacy SSE, losing the stream now closes the connection, as intended.
@@ -219,7 +224,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A reference config for the official servers in [modelcontextprotocol/servers](https://github.com/modelcontextprotocol/servers).
 - [REPORT.md](REPORT.md) and `pnpm measure`, comparing flat MCP, an inline SDK, and progressive Code Mode.
 
-[Unreleased]: https://github.com/minkaworks/mcptocodemode/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/minkaworks/mcptocodemode/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/minkaworks/mcptocodemode/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/minkaworks/mcptocodemode/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/minkaworks/mcptocodemode/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/minkaworks/mcptocodemode/compare/v0.5.1...v0.6.0
