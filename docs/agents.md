@@ -56,7 +56,7 @@ mcptocodemode serve --config /path/to/servers.json
 
 Leave `--config` out to use the configs it [discovers](configuration.md#discovery).
 
-Tested end to end with 0.6.1, each agent answering a question through the three tools while MCPtoCodeMode read that agent's config: Claude Code 2.1, Codex 0.163, OpenCode 2.1, Pi 1.3, and Grok 1.0. Cursor's config format is covered by tests; its agent was not run.
+Tested end to end before the Rust rewrite, each agent answering a question through the three tools while MCPtoCodeMode read that agent's config: Claude Code 2.1, Codex 0.163, OpenCode 2.1, Pi 1.3, and Grok 1.0. Cursor's config format is covered by tests; its agent was not run.
 
 ## Expose only three tools
 
