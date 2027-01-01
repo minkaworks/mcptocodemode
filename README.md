@@ -5,12 +5,12 @@ An MCP server that sits in front of your other MCP servers. The model gets three
 It is one native binary of about 5 MB, written in Rust.
 
 ```bash
-curl -fsSL https://tools.minkaworks.com/mcptocodemode/install | sh
+cargo install --git https://github.com/minkaworks/mcptocodemode
 mcptocodemode demo    # offline comparison, no keys or config
 mcptocodemode setup   # add it to your coding agents
 ```
 
-You can also download a [release](https://github.com/minkaworks/mcptocodemode/releases) for Linux, macOS or Windows, or build it with `cargo install --git https://github.com/minkaworks/mcptocodemode`.
+Without Rust, download the binary for Linux, macOS or Windows from the [releases page](https://github.com/minkaworks/mcptocodemode/releases) and put it on your `PATH`.
 
 `setup` supports Claude Code, Codex, Cursor, Grok, OpenCode, Pi and Claude Desktop. It reuses the MCP servers they already have and writes nothing until you confirm. Restart the agents afterwards. Your existing servers stay visible to the agent until you [take them out](docs/agents.md#expose-only-three-tools).
 

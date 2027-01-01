@@ -38,7 +38,7 @@ Use the pull request template. CI runs `cargo fmt --check`, `cargo clippy --lock
 2. The gate above passes locally.
 3. `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) checks that the tag is on `main` and matches the version and the changelog, creates the GitHub release from that changelog section, builds `mcptocodemode-<target>.tar.gz` (`.zip` on Windows) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, smoke-tests each native build, and uploads them with `SHA256SUMS`. Rerunning it for a tag keeps the release and replaces the assets. The install script at `tools.minkaworks.com` is published separately from these assets.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) checks that the tag is on `main` and matches the version and the changelog, creates the GitHub release from that changelog section, builds `mcptocodemode-<target>.tar.gz` (`.zip` on Windows) for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`, smoke-tests each native build, and uploads them with `SHA256SUMS`. Rerunning it for a tag keeps the release and replaces the assets.
 
 A prerelease version such as `0.8.0-rc.1` makes a GitHub prerelease and skips the dated-section check.
 
