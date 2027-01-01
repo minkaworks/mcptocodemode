@@ -9,7 +9,7 @@ use mcptocodemode::catalog::{catalog_from_flat_tools, catalog_from_servers, name
 use mcptocodemode::config::{ServerSpec, Transport};
 use mcptocodemode::describe::{describe_target, render_sdk};
 use mcptocodemode::ident::{to_ident, unique_ident, unique_method_ident};
-use mcptocodemode::schema::{RenderOpts, schema_to_type};
+use mcptocodemode::schema::{RenderOpts, input_type, schema_to_type};
 use mcptocodemode::search::{SearchOptions, search_catalog};
 use mcptocodemode::types::{Catalog, ListedTool};
 use serde_json::{Value, json};
@@ -434,16 +434,54 @@ fn requires_every_part_of_an_all_of() {
     let parts = json!([{ "type": "string" }, { "enum": ["x"] }]);
     assert_eq!(render(json!({ "type": "array", "items": { "allOf": parts } })), "(string & \"x\")[]");
     // Properties next to the allOf apply too, and a part that only states
-    // requirements does not hide them.
+    // requirements makes them required.
     let ty = render(json!({
         "type": "object",
         "properties": { "a": { "type": "string" } },
         "allOf": [{ "type": "object", "properties": { "b": { "type": "number" } } }, { "required": ["a"] }]
     }));
     let compact: String = ty.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(compact, "{ a?: string; } & { b?: number; }", "{ty}");
+    assert_eq!(compact, "{ a: string; } & { b?: number; }", "{ty}");
+    // So does a `required` in one part that names a property of another, here
+    // through a $ref, a union and a nested allOf. A nested field keeps its own.
+    let ty = render(json!({
+        "allOf": [
+            { "$ref": "#/$defs/A" },
+            { "anyOf": [{ "properties": { "b": { "type": "number" } } }, { "type": "null" }] },
+            { "allOf": [{ "properties": { "c": { "type": "string" } } }] },
+            { "properties": { "d": { "type": "string" } }, "required": ["a", "b", "c"] }
+        ],
+        "$defs": { "A": { "properties": { "a": { "properties": { "a": { "type": "string" } } } } } }
+    }));
+    let compact: String = ty.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(compact, "{ a: { a?: string; }; } & ({ b: number; } | null) & { c: string; } & { d?: string; }", "{ty}");
     // With no part that renders, `unknown` is fine.
     assert_eq!(render(json!({ "allOf": [{ "$ref": "#/$defs/Missing" }, {}] })), "unknown");
+}
+
+#[test]
+fn leaves_a_bare_object_out_of_an_all_of() {
+    let part = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+    assert_eq!(render(json!({ "type": "object", "allOf": [part] })), render(part));
+    // It stays when no other part renders.
+    for parts in [json!([]), json!([{}]), json!([{ "type": "object" }])] {
+        assert_eq!(render(json!({ "type": "object", "allOf": parts })), "Record<string, unknown>");
+    }
+}
+
+#[test]
+fn requires_the_input_when_a_part_of_its_all_of_requires_a_field() {
+    let input = |required: Value| {
+        let filter = json!({ "properties": { "a": { "type": "string" } }, "required": required, "allOf": [{ "$ref": "#/$defs/Filter" }] });
+        json!({ "type": "object", "allOf": [{ "$ref": "#/$defs/Filter" }], "$defs": { "Filter": filter } })
+    };
+    // Filter refers to itself, which must not loop.
+    let (ty, optional) = input_type(&input(json!(["a"])), RenderOpts::default());
+    assert!(ty.contains("a: string;"), "{ty}");
+    assert!(!optional);
+    assert!(input_type(&input(json!([])), RenderOpts::default()).1);
+    let inline = json!({ "allOf": [{ "properties": { "a": { "type": "string" } } }, { "required": ["a"] }] });
+    assert!(!input_type(&inline, RenderOpts::default()).1);
 }
 
 // `A | B & C` is A, or B and C. A union part needs parentheses, unless the

@@ -3,6 +3,9 @@
 use crate::jsstr;
 use serde_json::Value;
 
+/// An object with no known fields.
+const ANY_OBJECT: &str = "Record<string, unknown>";
+
 #[derive(Clone, Copy)]
 pub struct RenderOpts {
     pub doc_chars: usize,
@@ -69,6 +72,26 @@ fn ref_target<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     Some(target)
 }
 
+/// The field names `schema` requires, with those of its `allOf` parts and of a
+/// local `$ref`. `seen` holds the references already followed, each only once.
+fn required_names<'a>(root: &'a Value, schema: &'a Value, seen: &mut Vec<&'a str>) -> Vec<&'a str> {
+    let mut names: Vec<&str> =
+        schema.get("required").and_then(Value::as_array).map(|items| items.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+        && !seen.contains(&reference)
+        && let Some(target) = ref_target(root, reference)
+    {
+        seen.push(reference);
+        names.extend(required_names(root, target, seen));
+    }
+    if let Some(Value::Array(parts)) = schema.get("allOf") {
+        for part in parts {
+            names.extend(required_names(root, part, seen));
+        }
+    }
+    names
+}
+
 /// The TypeScript type of `schema`. A local `$ref` renders as if the schema
 /// it names was written in place.
 pub fn schema_to_type(schema: Option<&Value>, depth: usize, opts: RenderOpts) -> String {
@@ -81,6 +104,12 @@ pub fn schema_to_type(schema: Option<&Value>, depth: usize, opts: RenderOpts) ->
 /// `unknown` instead of looping forever, and so does a fourth: types that all
 /// refer to each other would otherwise render every possible path.
 fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, open: &mut Vec<String>) -> String {
+    render_part(root, schema, depth, opts, open, &[])
+}
+
+/// `render` for a schema that may be part of an `allOf`. `outer` holds the
+/// field names the whole `allOf` requires, whichever part lists them.
+fn render_part(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, open: &mut Vec<String>, outer: &[&str]) -> String {
     let Some(schema) = schema else { return "unknown".into() };
     let Some(obj) = schema.as_object() else {
         return "unknown".into();
@@ -91,7 +120,7 @@ fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, 
             && let Some(target) = ref_target(root, reference)
         {
             open.push(reference.into());
-            let ty = render(root, Some(target), depth, opts, open);
+            let ty = render_part(root, Some(target), depth, opts, open, outer);
             open.pop();
             return ty;
         }
@@ -108,12 +137,21 @@ fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, 
     // Every part applies, and so do the keywords next to `allOf`. A part that
     // does not render says nothing about the type, so it is left out.
     if let Some(Value::Array(parts)) = obj.get("allOf") {
+        let mut outer = outer.to_vec();
+        outer.extend(required_names(root, schema, &mut Vec::new()));
         let mut own = obj.clone();
         own.remove("allOf");
         let own = Value::Object(own);
         let mut rendered: Vec<String> =
-            std::iter::once(&own).chain(parts).map(|part| render(root, Some(part), depth, opts, open)).collect();
+            std::iter::once(&own).chain(parts).map(|part| render_part(root, Some(part), depth, opts, open, &outer)).collect();
         rendered.retain(|part| part != "unknown");
+        // A bare `type: object` adds nothing to another part, and its `Record`
+        // would let any key through.
+        if rendered.iter().any(|part| part != ANY_OBJECT) {
+            rendered.retain(|part| part != ANY_OBJECT);
+        } else {
+            rendered.truncate(1);
+        }
         return match rendered.len() {
             0 => "unknown".into(),
             1 => rendered.remove(0),
@@ -135,7 +173,7 @@ fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, 
     if let Some(parts) = union
         && !parts.is_empty()
     {
-        let rendered: Vec<String> = parts.iter().map(|part| render(root, Some(part), depth, opts, open)).collect();
+        let rendered: Vec<String> = parts.iter().map(|part| render_part(root, Some(part), depth, opts, open, outer)).collect();
         if rendered.iter().any(|part| part != "unknown") {
             return rendered.join(" | ");
         }
@@ -146,14 +184,14 @@ fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, 
             .map(|t| {
                 let mut copy = obj.clone();
                 copy.insert("type".into(), t.clone());
-                render(root, Some(&Value::Object(copy)), depth, opts, open)
+                render_part(root, Some(&Value::Object(copy)), depth, opts, open, outer)
             })
             .collect::<Vec<_>>()
             .join(" | ");
     }
     let kind = obj.get("type").and_then(Value::as_str);
     if kind == Some("object") || obj.get("properties").is_some_and(|p| !p.is_null()) {
-        return object_type(root, obj, depth, opts, open);
+        return object_type(root, obj, depth, opts, open, outer);
     }
     match kind {
         Some("array") => array_type(root, obj, depth, opts, open),
@@ -165,7 +203,14 @@ fn render(root: &Value, schema: Option<&Value>, depth: usize, opts: RenderOpts, 
     }
 }
 
-fn object_type(root: &Value, schema: &serde_json::Map<String, Value>, depth: usize, opts: RenderOpts, open: &mut Vec<String>) -> String {
+fn object_type(
+    root: &Value,
+    schema: &serde_json::Map<String, Value>,
+    depth: usize,
+    opts: RenderOpts,
+    open: &mut Vec<String>,
+    outer: &[&str],
+) -> String {
     let empty = serde_json::Map::new();
     let properties = schema.get("properties").and_then(Value::as_object).unwrap_or(&empty);
     let required: Vec<&str> =
@@ -174,7 +219,7 @@ fn object_type(root: &Value, schema: &serde_json::Map<String, Value>, depth: usi
     let end = "  ".repeat(depth);
     let mut lines = Vec::new();
     for (key, value) in properties {
-        let optional = if required.contains(&key.as_str()) { "" } else { "?" };
+        let optional = if required.contains(&key.as_str()) || outer.contains(&key.as_str()) { "" } else { "?" };
         lines.push(format!(
             "{}{}{}{}: {};",
             doc_line(value.get("description"), &pad, opts),
@@ -192,11 +237,7 @@ fn object_type(root: &Value, schema: &serde_json::Map<String, Value>, depth: usi
         _ => {}
     }
     if lines.is_empty() {
-        return if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
-            "{}".into()
-        } else {
-            "Record<string, unknown>".into()
-        };
+        return if schema.get("additionalProperties") == Some(&Value::Bool(false)) { "{}".into() } else { ANY_OBJECT.into() };
     }
     format!("{{\n{}\n{end}}}", lines.join("\n"))
 }
@@ -215,6 +256,5 @@ fn array_type(root: &Value, schema: &serde_json::Map<String, Value>, depth: usiz
 /// Argument type for a tool. No required fields makes the argument optional.
 pub fn input_type(schema: &Value, opts: RenderOpts) -> (String, bool) {
     let ty = schema_to_type(Some(schema), 1, opts);
-    let required = schema.get("required").and_then(Value::as_array).map(|r| r.len()).unwrap_or(0);
-    (ty, required == 0)
+    (ty, required_names(schema, schema, &mut Vec::new()).is_empty())
 }
