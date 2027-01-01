@@ -51,6 +51,8 @@ pub fn home_dir() -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct DiscoverResult {
     pub servers: Vec<ServerSpec>,
+    /// Each file's own servers, before later files replace those with the same name.
+    pub file_servers: Vec<(String, Vec<ServerSpec>)>,
     pub limits: Limits,
     pub files: Vec<String>,
     pub warnings: Vec<String>,
@@ -74,6 +76,7 @@ pub fn discover_config(options: &DiscoverOptions) -> DiscoverResult {
     let mut warnings = Vec::new();
     let mut warning_files: Vec<String> = Vec::new();
     let mut servers: Vec<ServerSpec> = Vec::new();
+    let mut file_servers = Vec::new();
     let mut limits = PartialLimits::default();
 
     for candidate in candidates {
@@ -109,13 +112,14 @@ pub fn discover_config(options: &DiscoverOptions) -> DiscoverResult {
         if parsed.servers.is_empty() && parsed.limits.is_none() {
             continue;
         }
-        files.push(name);
+        files.push(name.clone());
+        file_servers.push((name, parsed.servers.clone()));
         servers = merge_servers(servers, parsed.servers);
         if let Some(found) = parsed.limits {
             limits.merge(&found);
         }
     }
-    DiscoverResult { servers, limits: limits.resolve(), files, warnings, warning_files }
+    DiscoverResult { servers, file_servers, limits: limits.resolve(), files, warnings, warning_files }
 }
 
 fn push_unique(list: &mut Vec<String>, item: &str) {

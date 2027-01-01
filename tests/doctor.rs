@@ -164,6 +164,37 @@ fn does_not_count_this_binarys_serve_entry_as_an_upstream() {
     assert_eq!(run(&f, env(&[])).servers, 1);
 }
 
+#[test]
+fn reports_an_agents_codemode_entry_whose_command_is_missing() {
+    let (f, _) = fixture(json!({ "mcpServers": { "good": { "command": common::BIN } } }));
+    let home = f.root.join("home");
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    let agent = home.join(".cursor/mcp.json");
+    let write = |file: &Path, command: &str, args: &[&str]| {
+        fs::write(file, json!({ "mcpServers": { "codemode": { "command": command, "args": args } } }).to_string()).unwrap();
+    };
+    let diagnosed = || diagnose(&options(&f.root, &home, env(&[])), &[]);
+    let assert_reported = |case: &str| {
+        let report = diagnosed();
+        assert!(!report.ok, "{case}: {:?}", report.checks);
+        let errors: Vec<_> = report.checks.iter().filter(|c| !c.ok).collect();
+        assert_eq!(errors.len(), 1, "{case}: {errors:?}");
+        let shown = format!("{}: {}", errors[0].target, errors[0].message);
+        assert!(shown.contains(&agent.display().to_string()) && shown.contains("setup"), "{case}: {shown}");
+    };
+
+    write(&agent, common::BIN, &["serve"]);
+    let working = diagnosed();
+    assert!(working.ok && working.checks.len() == 1, "{:?}", working.checks);
+
+    let missing = f.root.join("homebrew/bin/npx").display().to_string();
+    write(&agent, &missing, &["-y", "mcptocodemode", "serve"]);
+    assert_reported("one agent");
+    // Another agent's working entry has the same name, but does not repair this one.
+    write(&f.root.join(".mcp.json"), common::BIN, &["serve"]);
+    assert_reported("two agents");
+}
+
 /// A TypeScript-era checkout of this package, as an older config may still launch it.
 fn checkout(root: &Path, package: &str) -> PathBuf {
     let checkout = root.join("checkout");

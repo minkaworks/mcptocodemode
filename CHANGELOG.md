@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- `doctor` reports an agent's own MCPtoCodeMode entry when the absolute path it runs is missing or not executable, names the config file, and suggests running `setup` again. It used to skip the entry and exit 0.
+
 ## [0.7.1] - 2027-01-01
 
 ### Changed
