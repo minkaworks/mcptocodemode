@@ -9,7 +9,7 @@ use mcptocodemode::catalog::{catalog_from_flat_tools, catalog_from_servers, name
 use mcptocodemode::config::{ServerSpec, Transport};
 use mcptocodemode::describe::{describe_target, render_sdk};
 use mcptocodemode::ident::{to_ident, unique_ident, unique_method_ident};
-use mcptocodemode::schema::{RenderOpts, schema_to_type};
+use mcptocodemode::schema::{RenderOpts, input_type, schema_to_type};
 use mcptocodemode::search::{SearchOptions, search_catalog};
 use mcptocodemode::types::{Catalog, ListedTool};
 use serde_json::{Value, json};
@@ -382,6 +382,129 @@ fn describes_local_refs_in_input_and_output_schemas() {
     let found = search(&catalog, "find issues", None);
     let signature = found["hits"][0]["signature"].as_str().unwrap();
     assert!(signature.contains("status: \"open\" | \"closed\";"), "{signature}");
+}
+
+// Pydantic v1 writes an allOf with one $ref for a nested model that has a
+// description or a default.
+#[test]
+fn describes_the_fields_of_an_all_of_parameter() {
+    let catalog = catalog_from_servers(&[(
+        "orders",
+        common::tools(json!([{
+            "name": "find",
+            "description": "Find orders.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filter": { "description": "Which orders to return", "allOf": [{ "$ref": "#/definitions/Filter" }] },
+                    "exclude": { "default": { "status": "closed" }, "allOf": [{ "$ref": "#/definitions/Filter" }] }
+                },
+                "definitions": { "Filter": {
+                    "type": "object",
+                    "properties": { "status": { "enum": ["open", "closed"] }, "limit": { "type": "integer" } },
+                    "required": ["status"]
+                } }
+            }
+        }])),
+    )]);
+    let found = search(&catalog, "find orders", None);
+    for (from, ts) in [
+        ("describe", describe_target(&catalog, "orders.find").unwrap()),
+        ("search", found["hits"][0]["signature"].as_str().unwrap().to_string()),
+        ("sdk", render_sdk(&catalog)),
+    ] {
+        let compact: String = ts.split_whitespace().collect::<Vec<_>>().join(" ");
+        for key in ["filter", "exclude"] {
+            let expected = format!("{key}?: {{ status: \"open\" | \"closed\"; limit?: number; }};");
+            assert!(compact.contains(&expected), "{from}, {key}: {ts}");
+        }
+    }
+}
+
+// An intersection and one merged object both require every part.
+#[test]
+fn requires_every_part_of_an_all_of() {
+    let ty = render(json!({ "allOf": [
+        { "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"] },
+        { "type": "object", "properties": { "b": { "type": "number" } }, "required": ["b"] }
+    ] }));
+    let compact: String = ty.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(["{ a: string; } & { b: number; }", "{ a: string; b: number; }"].contains(&compact.as_str()), "{ty}");
+    // An array of both parts, not the first part and an array of the second.
+    let parts = json!([{ "type": "string" }, { "enum": ["x"] }]);
+    assert_eq!(render(json!({ "type": "array", "items": { "allOf": parts } })), "(string & \"x\")[]");
+    // Properties next to the allOf apply too, and a part that only states
+    // requirements makes them required.
+    let ty = render(json!({
+        "type": "object",
+        "properties": { "a": { "type": "string" } },
+        "allOf": [{ "type": "object", "properties": { "b": { "type": "number" } } }, { "required": ["a"] }]
+    }));
+    let compact: String = ty.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(compact, "{ a: string; } & { b?: number; }", "{ty}");
+    // So does a `required` in one part that names a property of another, here
+    // through a $ref, a union and a nested allOf. A nested field keeps its own.
+    let ty = render(json!({
+        "allOf": [
+            { "$ref": "#/$defs/A" },
+            { "anyOf": [{ "properties": { "b": { "type": "number" } } }, { "type": "null" }] },
+            { "allOf": [{ "properties": { "c": { "type": "string" } } }] },
+            { "properties": { "d": { "type": "string" } }, "required": ["a", "b", "c"] }
+        ],
+        "$defs": { "A": { "properties": { "a": { "properties": { "a": { "type": "string" } } } } } }
+    }));
+    let compact: String = ty.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(compact, "{ a: { a?: string; }; } & ({ b: number; } | null) & { c: string; } & { d?: string; }", "{ty}");
+    // With no part that renders, `unknown` is fine.
+    assert_eq!(render(json!({ "allOf": [{ "$ref": "#/$defs/Missing" }, {}] })), "unknown");
+}
+
+#[test]
+fn leaves_a_bare_object_out_of_an_all_of() {
+    let part = json!({ "type": "object", "properties": { "a": { "type": "string" } } });
+    assert_eq!(render(json!({ "type": "object", "allOf": [part] })), render(part));
+    // It stays when no other part renders.
+    for parts in [json!([]), json!([{}]), json!([{ "type": "object" }])] {
+        assert_eq!(render(json!({ "type": "object", "allOf": parts })), "Record<string, unknown>");
+    }
+}
+
+#[test]
+fn requires_the_input_when_a_part_of_its_all_of_requires_a_field() {
+    let input = |required: Value| {
+        let filter = json!({ "properties": { "a": { "type": "string" } }, "required": required, "allOf": [{ "$ref": "#/$defs/Filter" }] });
+        json!({ "type": "object", "allOf": [{ "$ref": "#/$defs/Filter" }], "$defs": { "Filter": filter } })
+    };
+    // Filter refers to itself, which must not loop.
+    let (ty, optional) = input_type(&input(json!(["a"])), RenderOpts::default());
+    assert!(ty.contains("a: string;"), "{ty}");
+    assert!(!optional);
+    assert!(input_type(&input(json!([])), RenderOpts::default()).1);
+    let inline = json!({ "allOf": [{ "properties": { "a": { "type": "string" } } }, { "required": ["a"] }] });
+    assert!(!input_type(&inline, RenderOpts::default()).1);
+}
+
+// `A | B & C` is A, or B and C. A union part needs parentheses, unless the
+// other part is repeated in each alternative.
+#[test]
+fn keeps_the_meaning_of_a_union_inside_an_all_of() {
+    for key in ["anyOf", "oneOf"] {
+        let union = json!({ key: [
+            { "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"] },
+            { "type": "object", "properties": { "b": { "type": "string" } }, "required": ["b"] }
+        ] });
+        let other = json!({ "type": "object", "properties": { "c": { "type": "string" } }, "required": ["c"] });
+        let ty = render(json!({ "allOf": [union, other] }));
+        let compact: String = ty.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (a, b, c) = ("{ a: string; }", "{ b: string; }", "{ c: string; }");
+        let same_meaning = [
+            format!("({a} | {b}) & {c}"),
+            format!("{a} & {c} | {b} & {c}"),
+            format!("({a} & {c}) | ({b} & {c})"),
+            "{ a: string; c: string; } | { b: string; c: string; }".to_string(),
+        ];
+        assert!(same_meaning.contains(&compact), "{key}: {ty}");
+    }
 }
 
 // ident.test.ts

@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `describe`, `search` signatures and `cm sdk` show the fields of a parameter whose schema is an `allOf`, instead of `unknown`. Pydantic v1 writes one for a nested model with a default or description. A field that any part requires is required, and so is `input` when the whole schema requires a field.
 - Reading a large answer from a remote server takes time in proportion to its size. The event stream parser searched the whole buffer again for every chunk that arrived.
 - A call to a remote server fails at once when the server closes the response stream without an answer. It used to wait until the run timed out, which also lost the session's `state`. The call is not sent again. With legacy SSE, losing the stream now closes the connection, as intended.
 
