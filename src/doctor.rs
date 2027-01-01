@@ -54,6 +54,7 @@ pub fn diagnose(options: &DiscoverOptions, configs: &[String]) -> DoctorReport {
     let mut files: Vec<String> = Vec::new();
     let mut checks: Vec<DoctorCheck> = Vec::new();
     let mut servers: Vec<ServerSpec> = Vec::new();
+    let mut file_servers: Vec<(String, Vec<ServerSpec>)> = Vec::new();
     if !configs.is_empty() {
         for file in configs {
             files.push(file.clone());
@@ -70,6 +71,7 @@ pub fn diagnose(options: &DiscoverOptions, configs: &[String]) -> DoctorReport {
                             ),
                         ));
                     }
+                    file_servers.push((file.clone(), parsed.servers.clone()));
                     servers = merge_servers(servers, parsed.servers);
                 }
                 Err(_) => checks.push(error(file, "Cannot read this configuration file. Check the path and permissions.")),
@@ -83,6 +85,7 @@ pub fn diagnose(options: &DiscoverOptions, configs: &[String]) -> DoctorReport {
             }
         }
         servers = discovered.servers;
+        file_servers = discovered.file_servers;
         for file in &discovered.warning_files {
             checks.push(error(
                 file,
@@ -90,7 +93,24 @@ pub fn diagnose(options: &DiscoverOptions, configs: &[String]) -> DoctorReport {
             ));
         }
     }
-    // A wrapper entry is expected in the agent config; only its upstreams matter here.
+    // Each agent starts the wrapper entry in its own file, so check them before
+    // the merge by name. Only an absolute command means the same to every agent.
+    for (file, entries) in &file_servers {
+        for server in entries.iter().filter(|s| is_wrapper(s, cwd)) {
+            let command = Path::new(server.command.as_deref().unwrap_or_default());
+            if command.is_absolute() && !is_executable(command) {
+                let check = error(
+                    file,
+                    "The command that starts MCPtoCodeMode is missing or not executable. Run mcptocodemode setup again, or fix command in this file.",
+                );
+                // Discovery reads a file twice when the project is the home directory.
+                if !checks.contains(&check) {
+                    checks.push(check);
+                }
+            }
+        }
+    }
+    // A wrapper entry is expected in the agent config; only its upstreams count as servers.
     let upstreams: Vec<ServerSpec> = servers.into_iter().filter(|s| !is_wrapper(s, cwd)).collect();
     if upstreams.is_empty() {
         checks.push(error(

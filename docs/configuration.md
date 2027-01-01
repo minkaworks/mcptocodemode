@@ -73,7 +73,7 @@ cm doctor
 cm doctor --config /absolute/path/servers.json --json
 ```
 
-`doctor` checks the same configs `serve` would read, without starting anything. It reports unresolved variables, missing executables, bad working directories, and malformed URLs, prints only server names and config paths, and exits 1 on errors. It does not test sign-in, tool behavior, or remote availability. It may not recognize its own entry behind a launch wrapper. `cm list` tests real connections and exits 1 if any upstream fails.
+`doctor` checks the same configs `serve` would read, without starting anything. It reports unresolved variables, missing executables, bad working directories, malformed URLs, and agent entries that start MCPtoCodeMode from a path that no longer exists, prints only server names and config paths, and exits 1 on errors. It does not test sign-in, tool behavior, or remote availability. It may not recognize its own entry behind a launch wrapper. `cm list` tests real connections and exits 1 if any upstream fails.
 
 - **A GUI agent can't find a command that works in your terminal**: its PATH and environment differ from your shell's.
 - **Read-only mode refuses a method**: check the server's annotations, or use `--allow`.
