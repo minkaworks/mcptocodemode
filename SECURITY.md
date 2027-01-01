@@ -12,11 +12,8 @@ There is no bounty. We answer the report, fix a supported version or say why we 
 
 | Version | Fixes |
 | --- | --- |
-| 0.5.x | Yes |
-| 0.4.x | No |
-| 0.3.x | No |
-| 0.2.x | No |
-| 0.1.x | No |
+| 0.7.x | Yes |
+| Older, including the npm package | No |
 
 ## Scope
 
@@ -30,8 +27,8 @@ In scope:
 
 Out of scope:
 
-- An upstream tool doing the thing its description says. A tool that sends a message sends it when the guest calls it. `beforeCall` is how a host refuses that call.
+- An upstream tool doing the thing its description says. A tool that sends a message sends it when the guest calls it. `--read-only` is how a user refuses that call.
 - Availability of a third-party MCP server.
-- Whether a model writes a good program. [REPORT.md](REPORT.md) measures bytes and time, not model quality.
+- Whether a model writes a good program. [REPORT.md](REPORT.md) has the measurements we made.
 
-The guest runs in a fresh QuickJS context. The host binds `console`, `codemode.search`, `codemode.describe`, and the connected servers. It does not bind `fetch`, filesystem access, or `process`.
+The guest runs in a QuickJS isolate that belongs to one session. The host binds `console`, `state`, the `codemode` functions, and the connected servers. It does not bind `fetch`, filesystem access, or `process`.

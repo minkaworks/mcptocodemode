@@ -1,10 +1,13 @@
 # Configuration
 
+`cm` below is the optional short name for `mcptocodemode`; see [Commands](../README.md#commands).
+
 ## Discovery
 
 With no flags, `serve` reads the MCP configs on your machine, in this order. A later server with the same name wins.
 
 - `~/.codex/config.toml`, Claude Desktop, `~/.claude.json` (including the servers Claude Code stores for this project), `~/.cursor/mcp.json`, `~/.grok/config.toml`, `~/.config/opencode/opencode.json[c]`, `~/.config/mcp/mcp.json`, `~/.pi/agent/mcp.json`
+- `~/.config/mcptocodemode/servers.json`, where `add` saves servers
 - from the git root down to the current directory: `.mcp.json`, `mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`, `.grok/config.toml`, `.codex/config.toml`, `opencode.json[c]`, `.pi/mcp.json`
 - `./mcptocodemode.config.json`
 
@@ -42,7 +45,7 @@ cm find supabase
 cm add com.supabase/mcp
 ```
 
-`find` searches the [official MCP registry](https://registry.modelcontextprotocol.io) (about 48,000 servers). The registry's own search takes 20 to 40 seconds, so `index` downloads a local copy first (one to eight minutes); after that `find` answers in a second or two and fetches only what changed.
+`find` searches the [official MCP registry](https://registry.modelcontextprotocol.io) (about 105,000 servers in December 2026). The registry's own search takes 20 to 40 seconds, so `index` downloads a local copy first (one to eight minutes); after that `find` answers in a second or two and fetches only what changed.
 
 Anyone can publish to the registry, so `find` tags what it can vouch for:
 
@@ -70,7 +73,7 @@ cm doctor
 cm doctor --config /absolute/path/servers.json --json
 ```
 
-`doctor` checks the same configs `serve` would read, without starting anything. It reports unresolved variables, missing executables, bad working directories, and malformed URLs, prints only server names and config paths, and exits 1 on errors. It does not test sign-in, tool behavior, or remote availability. Unusual Node options or launch wrappers can hide its own entry from it. `cm list` tests real connections and exits 1 if any upstream fails.
+`doctor` checks the same configs `serve` would read, without starting anything. It reports unresolved variables, missing executables, bad working directories, and malformed URLs, prints only server names and config paths, and exits 1 on errors. It does not test sign-in, tool behavior, or remote availability. It may not recognize its own entry behind a launch wrapper. `cm list` tests real connections and exits 1 if any upstream fails.
 
 - **A GUI agent can't find a command that works in your terminal**: its PATH and environment differ from your shell's.
 - **Read-only mode refuses a method**: check the server's annotations, or use `--allow`.
@@ -78,7 +81,7 @@ cm doctor --config /absolute/path/servers.json --json
 
 ## Limits
 
-The code runs in a [QuickJS](https://github.com/quickjs-ng/quickjs) WebAssembly isolate that lasts for the session. `let` and `const` end with each run; `state` carries over. `reset: true` starts an empty session, and so does a run that times out.
+The code runs in a [QuickJS](https://github.com/quickjs-ng/quickjs) isolate that lasts for the session. `let` and `const` end with each run; `state` carries over. `reset: true` starts an empty session, and so does a run that times out.
 
 | Limit | Value |
 | --- | --- |

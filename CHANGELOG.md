@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The documentation describes the Rust binary only. `REPORT.md` keeps the results and says which version they measured, and `SECURITY.md` lists 0.7.x as the supported version.
 - `search` with a `server`, `describe`, and `execute` wait only for the servers they use, instead of every server without cached tools. A server that does not answer no longer holds up the others for 60 seconds. `search` across every server still waits for all of them. A server that is still connecting is listed with `connecting: true`.
 - `serve --registry` reads the local registry index when a search first needs it, instead of loading and rewriting it in every session. The first search also fetches what changed since the last sync and waits up to 2 seconds for it. With today's registry (about 105,000 servers), a session that never searches takes about 8 MB instead of more than 1 GB, and one that searched takes about 170 MB. A sync that finds nothing new no longer rewrites the file. The file format is unchanged.
 
@@ -15,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Reading a large answer from a remote server takes time in proportion to its size. The event stream parser searched the whole buffer again for every chunk that arrived.
 - A call to a remote server fails at once when the server closes the response stream without an answer. It used to wait until the run timed out, which also lost the session's `state`. The call is not sent again. With legacy SSE, losing the stream now closes the connection, as intended.
+
+### Removed
+
+- `STANDARD.md` and the 0.5 launch and review notes in `docs/`. They stay in the git history.
 
 ## [0.7.0] - 2026-12-15
 
